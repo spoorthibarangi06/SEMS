@@ -1,0 +1,32 @@
+{
+  "name": "sems-qr-emergency-system",
+  "version": "1.0.0",
+  "description": "SEMS - QR-Based Smart Emergency Medical System (Mobile-First PWA with Offline SOS & Auto-SMS/Call)",
+  "type": "module",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "dev": "node server/index.js",
+    "start": "node server/index.js",
+    "build": "vite build",
+    "dev:client": "vite",
+    "test": "node --test server/tests/*.test.js"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "helmet": "^8.0.0",
+    "jsqr": "^1.4.0",
+    "jspdf": "^2.5.2",
+    "lucide-react": "^0.475.0",
+    "qrcode": "^1.5.4",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "^4.3.4",
+    "vite": "^6.1.0"
+  }
+}

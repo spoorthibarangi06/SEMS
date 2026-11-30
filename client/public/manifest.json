@@ -1,0 +1,18 @@
+{
+  "name": "SEMS — Smart Emergency Medical System",
+  "short_name": "SEMS SOS",
+  "description": "Offline-resilient QR Emergency Medical ID, Auto-SOS SMS & Call Dispatch, and Voice Assistant",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0F172A",
+  "theme_color": "#DC2626",
+  "orientation": "portrait",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
