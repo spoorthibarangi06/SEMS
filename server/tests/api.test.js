@@ -10,8 +10,9 @@ process.env.EMRS_DB_PATH = tempDbPath;
 process.env.SMS_PROVIDER = 'mock';
 
 const { createApp } = await import('../index.js');
-const { db, DEMO_PROFILE_ID } = await import('../db.js');
+const { initDb, closeDb, getRawEncryptedProfile, DEMO_PROFILE_ID } = await import('../db.js');
 
+await initDb();
 const app = createApp();
 let server;
 let baseUrl;
@@ -28,7 +29,7 @@ test.before(async () => {
 
 test.after(async () => {
   await new Promise((resolve) => server.close(resolve));
-  db.close();
+  await closeDb();
   for (const suffix of ['', '-wal', '-shm']) {
     if (fs.existsSync(tempDbPath + suffix)) {
       fs.unlinkSync(tempDbPath + suffix);
@@ -41,6 +42,7 @@ test('GET /api/health and public demo emergency profile omits private fields', a
   assert.equal(healthResp.status, 200);
   const health = await healthResp.json();
   assert.equal(health.status, 'ok');
+  assert.equal(health.database_engine, 'sqlite');
 
   const sosResp = await fetch(`${baseUrl}/api/sos/${DEMO_PROFILE_ID}`);
   assert.equal(sosResp.status, 200);
@@ -100,7 +102,7 @@ test('Email registration, login, encrypted profile update, contacts reorder, QR 
   assert.ok(!updData.qr.payloads.offline_plain_text.includes('http'));
 
   // Verify sensitive fields are AES-encrypted at rest in SQLite
-  const rawRow = db.prepare('SELECT allergies_enc FROM medical_profiles WHERE id = ?').get(profileId);
+  const rawRow = await getRawEncryptedProfile(profileId);
   assert.ok(!rawRow.allergies_enc.includes('Shellfish'));
   assert.equal(rawRow.allergies_enc.split('.').length, 3);
 

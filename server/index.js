@@ -7,12 +7,25 @@ import express from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
 import {
-  db,
   DEMO_PROFILE_ID,
+  databaseEngine,
+  initDb,
+  findUserByEmail,
+  findUserByPhone,
   createUserAccount,
   getProfileByAccountId,
   getProfileById,
   updateMedicalProfile,
+  deleteUserAccount,
+  saveOtp,
+  verifyAndConsumeOtp,
+  addEmergencyContact,
+  reorderEmergencyContacts,
+  updateEmergencyContact,
+  deleteEmergencyContact,
+  getSosHistory,
+  getSosAlertById,
+  insertSosAlert,
   formatPublicEmergencyProfile
 } from './db.js';
 import { verifyPassword, signToken, verifyToken } from './crypto.js';
@@ -76,7 +89,6 @@ export function createApp() {
   }
 
   function getQrOrigin(req) {
-    // Allow explicit override from QR Studio query param or APP_ORIGIN env var
     const requestedOrigin = req.query?.origin ? String(req.query.origin).trim() : '';
     if (requestedOrigin && /^https?:\/\/[^/]+$/i.test(requestedOrigin)) {
       return requestedOrigin;
@@ -88,7 +100,6 @@ export function createApp() {
     const proto = req.headers['x-forwarded-proto'] || req.protocol || 'http';
     const rawHost = req.headers['x-forwarded-host'] || req.headers.host || `localhost:${process.env.PORT || 3000}`;
 
-    // If accessed via localhost / 127.0.0.1, rewrite to the PC's LAN IPv4 so phones scanning the QR reach the emergency view!
     const hostOnly = rawHost.split(':')[0].toLowerCase();
     if (hostOnly === 'localhost' || hostOnly === '127.0.0.1') {
       const lanIp = getLanIpv4();
@@ -101,15 +112,21 @@ export function createApp() {
     return `${proto}://${rawHost}`;
   }
 
-  app.get('/api/health', (_req, res) => {
-    res.json({
-      status: 'ok',
-      service: 'SEMS — Smart Emergency Medical System',
-      demo_profile_id: DEMO_PROFILE_ID,
-      lan_ip: getLanIpv4(),
-      sms_provider: process.env.SMS_PROVIDER || 'mock',
-      timestamp: new Date().toISOString()
-    });
+  app.get('/api/health', async (_req, res) => {
+    try {
+      await initDb();
+      res.json({
+        status: 'ok',
+        service: 'SEMS — Smart Emergency Medical System',
+        database_engine: databaseEngine,
+        demo_profile_id: DEMO_PROFILE_ID,
+        lan_ip: getLanIpv4(),
+        sms_provider: process.env.SMS_PROVIDER || 'mock',
+        timestamp: new Date().toISOString()
+      });
+    } catch (err) {
+      res.status(500).json({ status: 'error', error: err.message });
+    }
   });
 
   // --- AUTH ENDPOINTS ---
@@ -123,19 +140,19 @@ export function createApp() {
         return res.status(400).json({ error: 'Password must be at least 6 characters' });
       }
       const cleanEmail = String(email).trim().toLowerCase();
-      const existing = db.prepare('SELECT account_id FROM users WHERE email = ?').get(cleanEmail);
+      const existing = await findUserByEmail(cleanEmail);
       if (existing) {
         return res.status(409).json({ error: 'An account with this email already exists' });
       }
       if (phone) {
         const cleanPhone = String(phone).trim();
-        const phoneExisting = db.prepare('SELECT account_id FROM users WHERE phone = ?').get(cleanPhone);
+        const phoneExisting = await findUserByPhone(cleanPhone);
         if (phoneExisting) {
           return res.status(409).json({ error: 'An account with this phone number already exists' });
         }
       }
 
-      const { account_id, profile } = createUserAccount({
+      const { account_id, profile } = await createUserAccount({
         email: cleanEmail,
         phone: phone ? String(phone).trim() : null,
         password: String(password),
@@ -150,190 +167,196 @@ export function createApp() {
     }
   });
 
-  app.post('/api/auth/login', (req, res) => {
-    const { email, password } = req.body || {};
-    if (!email || !password) {
-      return res.status(400).json({ error: 'Email and password are required' });
+  app.post('/api/auth/login', async (req, res) => {
+    try {
+      const { email, password } = req.body || {};
+      if (!email || !password) {
+        return res.status(400).json({ error: 'Email and password are required' });
+      }
+      const cleanEmail = String(email).trim().toLowerCase();
+      const user = await findUserByEmail(cleanEmail);
+      if (!user || !verifyPassword(String(password), user.password_hash)) {
+        return res.status(401).json({ error: 'Invalid email or password' });
+      }
+      const profile = await getProfileByAccountId(user.account_id);
+      const token = signToken({ account_id: user.account_id, profile_id: profile.id });
+      return res.json({ token, profile });
+    } catch (err) {
+      return res.status(500).json({ error: err.message || 'Login failed' });
     }
-    const cleanEmail = String(email).trim().toLowerCase();
-    const user = db.prepare('SELECT * FROM users WHERE email = ?').get(cleanEmail);
-    if (!user || !verifyPassword(String(password), user.password_hash)) {
-      return res.status(401).json({ error: 'Invalid email or password' });
-    }
-    const profile = getProfileByAccountId(user.account_id);
-    const token = signToken({ account_id: user.account_id, profile_id: profile.id });
-    return res.json({ token, profile });
   });
 
   app.post('/api/auth/otp/request', async (req, res) => {
-    const { phone } = req.body || {};
-    const cleanPhone = String(phone || '').trim();
-    if (!cleanPhone || cleanPhone.length < 7) {
-      return res.status(400).json({ error: 'Valid mobile number is required' });
+    try {
+      const { phone } = req.body || {};
+      const cleanPhone = String(phone || '').trim();
+      if (!cleanPhone || cleanPhone.length < 7) {
+        return res.status(400).json({ error: 'Valid mobile number is required' });
+      }
+      const code = String(crypto.randomInt(100000, 999999));
+      const expiresAt = Date.now() + 5 * 60 * 1000;
+
+      await saveOtp(cleanPhone, code, expiresAt);
+
+      await dispatchSmsToContacts({
+        contacts: [{ name: 'SEMS User', relationship: 'Self', phone_number: cleanPhone }],
+        messageBody: `Your SEMS verification OTP is ${code}. Valid for 5 minutes.`
+      });
+
+      const isMock = (process.env.SMS_PROVIDER || 'mock').toLowerCase() === 'mock';
+      return res.json({
+        sent: true,
+        expires_in_seconds: 300,
+        ...(isMock ? { demo_otp: code } : {})
+      });
+    } catch (err) {
+      return res.status(500).json({ error: err.message || 'Failed to request OTP' });
     }
-    const code = String(crypto.randomInt(100000, 999999));
-    const expiresAt = Date.now() + 5 * 60 * 1000;
-
-    db.prepare(
-      `INSERT INTO otp_codes (phone, code, expires_at) VALUES (?, ?, ?)
-       ON CONFLICT(phone) DO UPDATE SET code = excluded.code, expires_at = excluded.expires_at`
-    ).run(cleanPhone, code, expiresAt);
-
-    await dispatchSmsToContacts({
-      contacts: [{ name: 'SEMS User', relationship: 'Self', phone_number: cleanPhone }],
-      messageBody: `Your SEMS verification OTP is ${code}. Valid for 5 minutes.`
-    });
-
-    const isMock = (process.env.SMS_PROVIDER || 'mock').toLowerCase() === 'mock';
-    return res.json({
-      sent: true,
-      expires_in_seconds: 300,
-      ...(isMock ? { demo_otp: code } : {})
-    });
   });
 
   app.post('/api/auth/otp/verify', async (req, res) => {
-    const { phone, code, full_name } = req.body || {};
-    const cleanPhone = String(phone || '').trim();
-    const cleanCode = String(code || '').trim();
-    if (!cleanPhone || !cleanCode) {
-      return res.status(400).json({ error: 'Phone number and OTP code are required' });
-    }
+    try {
+      const { phone, code, full_name } = req.body || {};
+      const cleanPhone = String(phone || '').trim();
+      const cleanCode = String(code || '').trim();
+      if (!cleanPhone || !cleanCode) {
+        return res.status(400).json({ error: 'Phone number and OTP code are required' });
+      }
 
-    const otpRow = db.prepare('SELECT * FROM otp_codes WHERE phone = ?').get(cleanPhone);
-    if (!otpRow || otpRow.code !== cleanCode || otpRow.expires_at < Date.now()) {
-      return res.status(401).json({ error: 'Invalid or expired OTP code' });
-    }
-    db.prepare('DELETE FROM otp_codes WHERE phone = ?').run(cleanPhone);
+      const valid = await verifyAndConsumeOtp(cleanPhone, cleanCode);
+      if (!valid) {
+        return res.status(401).json({ error: 'Invalid or expired OTP code' });
+      }
 
-    let user = db.prepare('SELECT * FROM users WHERE phone = ?').get(cleanPhone);
-    let profile;
-    if (!user) {
-      const created = createUserAccount({
-        email: null,
-        phone: cleanPhone,
-        password: null,
-        full_name: full_name ? String(full_name).trim() : `Patient ${cleanPhone.slice(-4)}`
-      });
-      user = { account_id: created.account_id };
-      profile = created.profile;
-    } else {
-      profile = getProfileByAccountId(user.account_id);
-    }
+      let user = await findUserByPhone(cleanPhone);
+      let profile;
+      if (!user) {
+        const created = await createUserAccount({
+          email: null,
+          phone: cleanPhone,
+          password: null,
+          full_name: full_name ? String(full_name).trim() : `Patient ${cleanPhone.slice(-4)}`
+        });
+        user = { account_id: created.account_id };
+        profile = created.profile;
+      } else {
+        profile = await getProfileByAccountId(user.account_id);
+      }
 
-    const token = signToken({ account_id: user.account_id, profile_id: profile.id });
-    const qr = await generateProfileQrBundle(profile, getQrOrigin(req));
-    return res.json({ token, profile, qr });
+      const token = signToken({ account_id: user.account_id, profile_id: profile.id });
+      const qr = await generateProfileQrBundle(profile, getQrOrigin(req));
+      return res.json({ token, profile, qr });
+    } catch (err) {
+      return res.status(500).json({ error: err.message || 'OTP verification failed' });
+    }
   });
 
-  app.get('/api/auth/me', requireAuth, (req, res) => {
-    const profile = getProfileByAccountId(req.auth.account_id);
-    if (!profile) return res.status(404).json({ error: 'Profile not found' });
-    return res.json({ profile });
+  app.get('/api/auth/me', requireAuth, async (req, res) => {
+    try {
+      const profile = await getProfileByAccountId(req.auth.account_id);
+      if (!profile) return res.status(404).json({ error: 'Profile not found' });
+      return res.json({ profile });
+    } catch (err) {
+      return res.status(500).json({ error: err.message });
+    }
   });
 
   // --- PROFILE & CONTACTS ---
-  app.get('/api/profile', requireAuth, (req, res) => {
-    const profile = getProfileByAccountId(req.auth.account_id);
-    if (!profile) return res.status(404).json({ error: 'Profile not found' });
-    return res.json({ profile });
+  app.get('/api/profile', requireAuth, async (req, res) => {
+    try {
+      const profile = await getProfileByAccountId(req.auth.account_id);
+      if (!profile) return res.status(404).json({ error: 'Profile not found' });
+      return res.json({ profile });
+    } catch (err) {
+      return res.status(500).json({ error: err.message });
+    }
   });
 
   app.put('/api/profile', requireAuth, async (req, res) => {
-    const updated = updateMedicalProfile(req.auth.account_id, req.body || {});
-    if (!updated) return res.status(404).json({ error: 'Profile not found' });
-    const qr = await generateProfileQrBundle(updated, getQrOrigin(req));
-    return res.json({ profile: updated, qr });
+    try {
+      const updated = await updateMedicalProfile(req.auth.account_id, req.body || {});
+      if (!updated) return res.status(404).json({ error: 'Profile not found' });
+      const qr = await generateProfileQrBundle(updated, getQrOrigin(req));
+      return res.json({ profile: updated, qr });
+    } catch (err) {
+      return res.status(500).json({ error: err.message || 'Profile update failed' });
+    }
   });
 
-  app.delete('/api/profile', requireAuth, (req, res) => {
-    db.prepare('DELETE FROM users WHERE account_id = ?').run(req.auth.account_id);
-    return res.json({ deleted: true });
+  app.delete('/api/profile', requireAuth, async (req, res) => {
+    try {
+      await deleteUserAccount(req.auth.account_id);
+      return res.json({ deleted: true });
+    } catch (err) {
+      return res.status(500).json({ error: err.message });
+    }
   });
 
   app.post('/api/contacts', requireAuth, async (req, res) => {
-    const profile = getProfileByAccountId(req.auth.account_id);
-    if (!profile) return res.status(404).json({ error: 'Profile not found' });
-    const { name, relationship, phone_number } = req.body || {};
-    if (!name || !phone_number) {
-      return res.status(400).json({ error: 'Contact name and phone number are required' });
+    try {
+      const profile = await getProfileByAccountId(req.auth.account_id);
+      if (!profile) return res.status(404).json({ error: 'Profile not found' });
+      const { name, relationship, phone_number } = req.body || {};
+      if (!name || !phone_number) {
+        return res.status(400).json({ error: 'Contact name and phone number are required' });
+      }
+      const updated = await addEmergencyContact(profile.id, { name, relationship, phone_number });
+      const qr = await generateProfileQrBundle(updated, getQrOrigin(req));
+      return res.status(201).json({ profile: updated, qr });
+    } catch (err) {
+      return res.status(500).json({ error: err.message });
     }
-    const maxRow = db
-      .prepare('SELECT COALESCE(MAX(priority_order), 0) AS max_order FROM emergency_contacts WHERE user_id = ?')
-      .get(profile.id);
-    const contactId = crypto.randomUUID();
-    db.prepare(
-      `INSERT INTO emergency_contacts (contact_id, user_id, name, relationship, phone_number, priority_order)
-       VALUES (?, ?, ?, ?, ?, ?)`
-    ).run(
-      contactId,
-      profile.id,
-      String(name).trim(),
-      String(relationship || 'Emergency Contact').trim(),
-      String(phone_number).trim(),
-      (maxRow?.max_order || 0) + 1
-    );
-    const updated = getProfileById(profile.id);
-    const qr = await generateProfileQrBundle(updated, getQrOrigin(req));
-    return res.status(201).json({ profile: updated, qr });
   });
 
   app.put('/api/contacts/reorder', requireAuth, async (req, res) => {
-    const profile = getProfileByAccountId(req.auth.account_id);
-    if (!profile) return res.status(404).json({ error: 'Profile not found' });
-    const { contact_ids } = req.body || {};
-    if (!Array.isArray(contact_ids)) {
-      return res.status(400).json({ error: 'contact_ids array is required' });
+    try {
+      const profile = await getProfileByAccountId(req.auth.account_id);
+      if (!profile) return res.status(404).json({ error: 'Profile not found' });
+      const { contact_ids } = req.body || {};
+      if (!Array.isArray(contact_ids)) {
+        return res.status(400).json({ error: 'contact_ids array is required' });
+      }
+      const updated = await reorderEmergencyContacts(profile.id, contact_ids);
+      const qr = await generateProfileQrBundle(updated, getQrOrigin(req));
+      return res.json({ profile: updated, qr });
+    } catch (err) {
+      return res.status(500).json({ error: err.message });
     }
-    const stmt = db.prepare(
-      'UPDATE emergency_contacts SET priority_order = ? WHERE contact_id = ? AND user_id = ?'
-    );
-    contact_ids.forEach((cid, idx) => {
-      stmt.run(idx + 1, cid, profile.id);
-    });
-    const updated = getProfileById(profile.id);
-    const qr = await generateProfileQrBundle(updated, getQrOrigin(req));
-    return res.json({ profile: updated, qr });
   });
 
   app.put('/api/contacts/:contactId', requireAuth, async (req, res) => {
-    const profile = getProfileByAccountId(req.auth.account_id);
-    if (!profile) return res.status(404).json({ error: 'Profile not found' });
-    const { name, relationship, phone_number } = req.body || {};
-    db.prepare(
-      `UPDATE emergency_contacts
-       SET name = COALESCE(?, name),
-           relationship = COALESCE(?, relationship),
-           phone_number = COALESCE(?, phone_number)
-       WHERE contact_id = ? AND user_id = ?`
-    ).run(
-      name !== undefined ? String(name).trim() : null,
-      relationship !== undefined ? String(relationship).trim() : null,
-      phone_number !== undefined ? String(phone_number).trim() : null,
-      req.params.contactId,
-      profile.id
-    );
-    const updated = getProfileById(profile.id);
-    const qr = await generateProfileQrBundle(updated, getQrOrigin(req));
-    return res.json({ profile: updated, qr });
+    try {
+      const profile = await getProfileByAccountId(req.auth.account_id);
+      if (!profile) return res.status(404).json({ error: 'Profile not found' });
+      const { name, relationship, phone_number } = req.body || {};
+      const updated = await updateEmergencyContact(profile.id, req.params.contactId, {
+        name,
+        relationship,
+        phone_number
+      });
+      const qr = await generateProfileQrBundle(updated, getQrOrigin(req));
+      return res.json({ profile: updated, qr });
+    } catch (err) {
+      return res.status(500).json({ error: err.message });
+    }
   });
 
   app.delete('/api/contacts/:contactId', requireAuth, async (req, res) => {
-    const profile = getProfileByAccountId(req.auth.account_id);
-    if (!profile) return res.status(404).json({ error: 'Profile not found' });
-    db.prepare('DELETE FROM emergency_contacts WHERE contact_id = ? AND user_id = ?').run(
-      req.params.contactId,
-      profile.id
-    );
-    const updated = getProfileById(profile.id);
-    const qr = await generateProfileQrBundle(updated, getQrOrigin(req));
-    return res.json({ profile: updated, qr });
+    try {
+      const profile = await getProfileByAccountId(req.auth.account_id);
+      if (!profile) return res.status(404).json({ error: 'Profile not found' });
+      const updated = await deleteEmergencyContact(profile.id, req.params.contactId);
+      const qr = await generateProfileQrBundle(updated, getQrOrigin(req));
+      return res.json({ profile: updated, qr });
+    } catch (err) {
+      return res.status(500).json({ error: err.message });
+    }
   });
 
   // --- QR GENERATION ENDPOINTS ---
   app.get('/api/qr', requireAuth, async (req, res) => {
     try {
-      const profile = getProfileByAccountId(req.auth.account_id);
+      const profile = await getProfileByAccountId(req.auth.account_id);
       if (!profile) return res.status(404).json({ error: 'Profile not found' });
       const origin = getQrOrigin(req);
       const bundle = await generateProfileQrBundle(profile, origin);
@@ -349,7 +372,7 @@ export function createApp() {
 
   app.get('/api/qr/download', requireAuth, async (req, res) => {
     try {
-      const profile = getProfileByAccountId(req.auth.account_id);
+      const profile = await getProfileByAccountId(req.auth.account_id);
       if (!profile) return res.status(404).json({ error: 'Profile not found' });
       const origin = getQrOrigin(req);
       const payloads = buildQrPayloads(profile, origin);
@@ -388,17 +411,15 @@ export function createApp() {
   });
 
   // --- SOS HISTORY ---
-  app.get('/api/sos/history', requireAuth, (req, res) => {
-    const profile = getProfileByAccountId(req.auth.account_id);
-    if (!profile) return res.status(404).json({ error: 'Profile not found' });
-    const rows = db
-      .prepare('SELECT * FROM sos_alerts WHERE user_id = ? ORDER BY triggered_at DESC LIMIT 50')
-      .all(profile.id)
-      .map((r) => ({
-        ...r,
-        sms_recipients: JSON.parse(r.sms_recipients || '[]')
-      }));
-    return res.json({ alerts: rows });
+  app.get('/api/sos/history', requireAuth, async (req, res) => {
+    try {
+      const profile = await getProfileByAccountId(req.auth.account_id);
+      if (!profile) return res.status(404).json({ error: 'Profile not found' });
+      const alerts = await getSosHistory(profile.id);
+      return res.json({ alerts });
+    } catch (err) {
+      return res.status(500).json({ error: err.message });
+    }
   });
 
   function extractProfileId(rawParam) {
@@ -408,17 +429,21 @@ export function createApp() {
   }
 
   // --- PUBLIC BYSTANDER EMERGENCY VIEW & AUTO-SOS DISPATCH ---
-  app.get('/api/sos/:id', (req, res) => {
-    const profile = getProfileById(extractProfileId(req.params.id));
-    if (!profile) {
-      return res.status(404).json({ error: 'Emergency medical profile not found' });
+  app.get('/api/sos/:id', async (req, res) => {
+    try {
+      const profile = await getProfileById(extractProfileId(req.params.id));
+      if (!profile) {
+        return res.status(404).json({ error: 'Emergency medical profile not found' });
+      }
+      return res.json({ profile: formatPublicEmergencyProfile(profile) });
+    } catch (err) {
+      return res.status(500).json({ error: err.message });
     }
-    return res.json({ profile: formatPublicEmergencyProfile(profile) });
   });
 
   app.post('/api/sos/:id/trigger', async (req, res) => {
     try {
-      const profile = getProfileById(extractProfileId(req.params.id));
+      const profile = await getProfileById(extractProfileId(req.params.id));
       if (!profile) {
         return res.status(404).json({ error: 'Emergency medical profile not found' });
       }
@@ -439,7 +464,7 @@ export function createApp() {
       const timestamp = triggered_at || new Date().toISOString();
       const alertId = alert_id || crypto.randomUUID();
 
-      const existingAlert = db.prepare('SELECT * FROM sos_alerts WHERE alert_id = ?').get(alertId);
+      const existingAlert = await getSosAlertById(alertId);
       if (existingAlert) {
         return res.json({
           deduplicated: true,
@@ -472,24 +497,19 @@ export function createApp() {
         })
       ]);
 
-      db.prepare(
-        `INSERT INTO sos_alerts (
-          alert_id, user_id, latitude, longitude, accuracy, mode,
-          sms_status, sms_recipients, message_body, triggered_by, triggered_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      ).run(
-        alertId,
-        profile.id,
-        latNum,
-        lngNum,
-        accNum,
-        resolvedMode,
-        dispatchResult.status,
-        JSON.stringify(dispatchResult.results),
-        messageBody,
-        triggered_by || 'scan_auto',
-        timestamp
-      );
+      await insertSosAlert({
+        alert_id: alertId,
+        user_id: profile.id,
+        latitude: latNum,
+        longitude: lngNum,
+        accuracy: accNum,
+        mode: resolvedMode,
+        sms_status: dispatchResult.status,
+        sms_recipients: dispatchResult.results,
+        message_body: messageBody,
+        triggered_by: triggered_by || 'scan_auto',
+        triggered_at: timestamp
+      });
 
       const numbers = profile.emergency_contacts.map((c) => c.phone_number).filter(Boolean).join(',');
       const smsUri = numbers ? `sms:${numbers}?body=${encodeURIComponent(messageBody)}` : null;
@@ -542,10 +562,11 @@ const isMainModule =
 if (isMainModule) {
   const PORT = Number(process.env.PORT || 3000);
   const HOST = process.env.HOST || '0.0.0.0';
+  await initDb();
   const app = createApp();
   const server = app.listen(PORT, HOST, () => {
     const lanIp = getLanIpv4();
-    console.log(`SEMS Server running at http://localhost:${PORT}`);
+    console.log(`SEMS Server running at http://localhost:${PORT} (DB: ${databaseEngine})`);
     if (lanIp) {
       console.log(`SEMS Mobile LAN URL (for phone QR scans): http://${lanIp}:${PORT}`);
       console.log(`Demo emergency QR route: http://${lanIp}:${PORT}/sos/${DEMO_PROFILE_ID}`);
