@@ -16,7 +16,13 @@ if (isPostgres) {
   const isLocalPg = /localhost|127\.0\.0\.1/.test(DATABASE_URL);
   pgPool = new pg.Pool({
     connectionString: DATABASE_URL,
-    ssl: isLocalPg ? false : { rejectUnauthorized: false }
+    ssl: isLocalPg ? false : { rejectUnauthorized: false },
+    max: 10,
+    idleTimeoutMillis: 30000,
+    connectionTimeoutMillis: 10000
+  });
+  pgPool.on('error', (err) => {
+    console.error('PostgreSQL pool idle client error:', err.message);
   });
 } else {
   const DATA_DIR = path.resolve(process.cwd(), 'data');
@@ -180,7 +186,10 @@ export function initDb() {
     initPromise = (async () => {
       await createSchema();
       await seedDemoProfile();
-    })();
+    })().catch((err) => {
+      initPromise = null;
+      throw err;
+    });
   }
   return initPromise;
 }
@@ -312,7 +321,7 @@ export async function createUserAccount({ email, phone, password, full_name }) {
       );
       await client.query('COMMIT');
     } catch (err) {
-      await client.query('ROLLBACK');
+      await client.query('ROLLBACK').catch(() => {});
       throw err;
     } finally {
       client.release();
