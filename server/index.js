@@ -8,6 +8,7 @@ import cors from 'cors';
 import helmet from 'helmet';
 import {
   DEMO_PROFILE_ID,
+  DEMO_HOSPITAL_ID,
   databaseEngine,
   initDb,
   findUserByEmail,
@@ -26,9 +27,27 @@ import {
   getSosHistory,
   getSosAlertById,
   insertSosAlert,
-  formatPublicEmergencyProfile
+  formatPublicEmergencyProfile,
+  formatHospitalEmergencyProfile,
+  sanitizeHospital,
+  findHospitalById,
+  findHospitalByEmail,
+  createHospitalAccount,
+  recordHospitalAccessLog,
+  getHospitalAccessLogsByHospital,
+  getHospitalAccessLogsByPatient,
+  insertMedicalFile,
+  listMedicalFilesByUser,
+  getMedicalFileById,
+  deleteMedicalFile
 } from './db.js';
-import { verifyPassword, signToken, verifyToken } from './crypto.js';
+import { verifyPassword, signToken, verifyToken, getSecurityPosture } from './crypto.js';
+import {
+  getClientIp,
+  createRateLimiter,
+  createBruteForceGuard,
+  buildCorsOptions
+} from './security.js';
 import {
   buildSosMessage,
   dispatchSmsToContacts,
@@ -61,18 +80,52 @@ export function getLanIpv4() {
   return preferred ? preferred.address : null;
 }
 
-export function createApp() {
+export function createApp(securityConfig = {}) {
   const app = express();
   app.set('trust proxy', 1);
 
   app.use(
     helmet({
       contentSecurityPolicy: false,
-      crossOriginEmbedderPolicy: false
+      crossOriginEmbedderPolicy: false,
+      frameguard: { action: 'deny' },
+      referrerPolicy: { policy: 'strict-origin-when-cross-origin' }
     })
   );
-  app.use(cors());
-  app.use(express.json({ limit: '2mb' }));
+  app.use(cors(buildCorsOptions()));
+  app.use(express.json({ limit: '10mb' }));
+
+  const loginGuard = createBruteForceGuard({
+    maxAttempts: securityConfig.maxLoginAttempts || 5,
+    windowMs: 15 * 60 * 1000,
+    lockMs: 15 * 60 * 1000
+  });
+
+  const authRateLimiter = createRateLimiter({
+    windowMs: 15 * 60 * 1000,
+    maxRequests: securityConfig.authRateLimitMax || 40,
+    message: 'Too many authentication attempts. Please try again later.'
+  });
+
+  const otpRequestRateLimiter = createRateLimiter({
+    windowMs: 10 * 60 * 1000,
+    maxRequests: securityConfig.otpRateLimitMax || 8,
+    keyFn: (req) => `${getClientIp(req)}:${String(req.body?.phone || '').trim()}`,
+    message: 'Too many OTP requests. Please wait before requesting another code.'
+  });
+
+  const sosTriggerRateLimiter = createRateLimiter({
+    windowMs: 5 * 60 * 1000,
+    maxRequests: securityConfig.sosRateLimitMax || 20,
+    keyFn: (req) => `${getClientIp(req)}:${extractProfileId(req.params.id)}`,
+    message: 'Too many SOS trigger requests in a short period.'
+  });
+
+  const hospitalUnlockRateLimiter = createRateLimiter({
+    windowMs: 10 * 60 * 1000,
+    maxRequests: securityConfig.hospitalUnlockRateLimitMax || 30,
+    message: 'Too many hospital unlock attempts. Please wait and retry.'
+  });
 
   function requireAuth(req, res, next) {
     const authHeader = req.headers.authorization || '';
@@ -81,10 +134,24 @@ export function createApp() {
       return res.status(401).json({ error: 'Authentication required' });
     }
     const decoded = verifyToken(token);
-    if (!decoded || !decoded.account_id) {
-      return res.status(401).json({ error: 'Invalid or expired session token' });
+    if (!decoded || !decoded.account_id || decoded.role === 'hospital') {
+      return res.status(401).json({ error: 'Invalid or expired patient session token' });
     }
     req.auth = decoded;
+    return next();
+  }
+
+  function requireHospitalAuth(req, res, next) {
+    const authHeader = req.headers.authorization || '';
+    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
+    if (!token) {
+      return res.status(401).json({ error: 'Hospital authentication required' });
+    }
+    const decoded = verifyToken(token);
+    if (!decoded || decoded.role !== 'hospital' || !decoded.hospital_id) {
+      return res.status(401).json({ error: 'Invalid or expired hospital session token' });
+    }
+    req.hospitalAuth = decoded;
     return next();
   }
 
@@ -120,8 +187,10 @@ export function createApp() {
         service: 'SEMS — Smart Emergency Medical System',
         database_engine: databaseEngine,
         demo_profile_id: DEMO_PROFILE_ID,
+        demo_hospital_id: DEMO_HOSPITAL_ID,
         lan_ip: getLanIpv4(),
         sms_provider: process.env.SMS_PROVIDER || 'mock',
+        security_layer: getSecurityPosture(),
         timestamp: new Date().toISOString()
       });
     } catch (err) {
@@ -130,7 +199,7 @@ export function createApp() {
   });
 
   // --- AUTH ENDPOINTS ---
-  app.post('/api/auth/register', async (req, res) => {
+  app.post('/api/auth/register', authRateLimiter, async (req, res) => {
     try {
       const { email, password, phone, full_name } = req.body || {};
       if (!email || !password || !full_name) {
@@ -167,17 +236,29 @@ export function createApp() {
     }
   });
 
-  app.post('/api/auth/login', async (req, res) => {
+  app.post('/api/auth/login', authRateLimiter, async (req, res) => {
     try {
       const { email, password } = req.body || {};
       if (!email || !password) {
         return res.status(400).json({ error: 'Email and password are required' });
       }
       const cleanEmail = String(email).trim().toLowerCase();
+      const lockKey = `patient:${cleanEmail}`;
+      const lockState = loginGuard.checkLocked(lockKey);
+      if (lockState.locked) {
+        res.setHeader('Retry-After', String(lockState.retryAfterSeconds));
+        return res.status(429).json({
+          error: `Account temporarily locked due to repeated failed logins. Try again in ${lockState.retryAfterSeconds}s.`,
+          retry_after_seconds: lockState.retryAfterSeconds
+        });
+      }
+
       const user = await findUserByEmail(cleanEmail);
       if (!user || !verifyPassword(String(password), user.password_hash)) {
+        loginGuard.recordFailure(lockKey);
         return res.status(401).json({ error: 'Invalid email or password' });
       }
+      loginGuard.clearFailures(lockKey);
       const profile = await getProfileByAccountId(user.account_id);
       const token = signToken({ account_id: user.account_id, profile_id: profile.id });
       return res.json({ token, profile });
@@ -186,7 +267,7 @@ export function createApp() {
     }
   });
 
-  app.post('/api/auth/otp/request', async (req, res) => {
+  app.post('/api/auth/otp/request', otpRequestRateLimiter, async (req, res) => {
     try {
       const { phone } = req.body || {};
       const cleanPhone = String(phone || '').trim();
@@ -214,7 +295,7 @@ export function createApp() {
     }
   });
 
-  app.post('/api/auth/otp/verify', async (req, res) => {
+  app.post('/api/auth/otp/verify', authRateLimiter, async (req, res) => {
     try {
       const { phone, code, full_name } = req.body || {};
       const cleanPhone = String(phone || '').trim();
@@ -223,10 +304,22 @@ export function createApp() {
         return res.status(400).json({ error: 'Phone number and OTP code are required' });
       }
 
+      const lockKey = `otp:${cleanPhone}`;
+      const lockState = loginGuard.checkLocked(lockKey);
+      if (lockState.locked) {
+        res.setHeader('Retry-After', String(lockState.retryAfterSeconds));
+        return res.status(429).json({
+          error: `OTP verification temporarily locked. Request a new OTP in ${lockState.retryAfterSeconds}s.`,
+          retry_after_seconds: lockState.retryAfterSeconds
+        });
+      }
+
       const valid = await verifyAndConsumeOtp(cleanPhone, cleanCode);
       if (!valid) {
+        loginGuard.recordFailure(lockKey);
         return res.status(401).json({ error: 'Invalid or expired OTP code' });
       }
+      loginGuard.clearFailures(lockKey);
 
       let user = await findUserByPhone(cleanPhone);
       let profile;
@@ -410,6 +503,97 @@ export function createApp() {
     }
   });
 
+  // --- PATIENT ACCESS AUDIT LOGS & ENCRYPTED MEDICAL FILES ---
+  app.get('/api/profile/access-logs', requireAuth, async (req, res) => {
+    try {
+      const profile = await getProfileByAccountId(req.auth.account_id);
+      if (!profile) return res.status(404).json({ error: 'Profile not found' });
+      const logs = await getHospitalAccessLogsByPatient(profile.id);
+      return res.json({
+        logs: logs.map((l) => ({
+          ...l,
+          maps_url:
+            l.latitude !== null && l.longitude !== null
+              ? `https://maps.google.com/?q=${l.latitude},${l.longitude}`
+              : null
+        }))
+      });
+    } catch (err) {
+      return res.status(500).json({ error: err.message });
+    }
+  });
+
+  app.get('/api/files', requireAuth, async (req, res) => {
+    try {
+      const profile = await getProfileByAccountId(req.auth.account_id);
+      if (!profile) return res.status(404).json({ error: 'Profile not found' });
+      const files = await listMedicalFilesByUser(profile.id);
+      return res.json({ files });
+    } catch (err) {
+      return res.status(500).json({ error: err.message });
+    }
+  });
+
+  const ALLOWED_FILE_TYPES = new Set(['application/pdf', 'image/png', 'image/jpeg', 'image/jpg']);
+  const MAX_MEDICAL_FILE_BYTES = 5 * 1024 * 1024;
+
+  app.post('/api/files', requireAuth, async (req, res) => {
+    try {
+      const profile = await getProfileByAccountId(req.auth.account_id);
+      if (!profile) return res.status(404).json({ error: 'Profile not found' });
+      const { file_name, mime_type, content_base64 } = req.body || {};
+      const cleanName = String(file_name || '').trim();
+      const cleanMime = String(mime_type || '').trim().toLowerCase();
+      if (!cleanName || !cleanMime || !content_base64) {
+        return res.status(400).json({ error: 'file_name, mime_type, and content_base64 are required' });
+      }
+      if (!ALLOWED_FILE_TYPES.has(cleanMime)) {
+        return res.status(400).json({ error: 'Only PDF, PNG, and JPG medical files are supported' });
+      }
+      const rawB64 = String(content_base64).replace(/^data:[^;]+;base64,/, '');
+      const buf = Buffer.from(rawB64, 'base64');
+      if (!buf.length || buf.length > MAX_MEDICAL_FILE_BYTES) {
+        return res.status(400).json({ error: 'File must be non-empty and at most 5 MB' });
+      }
+      const file = await insertMedicalFile({
+        user_id: profile.id,
+        file_name: cleanName,
+        mime_type: cleanMime === 'image/jpg' ? 'image/jpeg' : cleanMime,
+        size_bytes: buf.length,
+        content_base64: rawB64
+      });
+      return res.status(201).json({ file });
+    } catch (err) {
+      return res.status(500).json({ error: err.message || 'File upload failed' });
+    }
+  });
+
+  app.get('/api/files/:fileId', requireAuth, async (req, res) => {
+    try {
+      const profile = await getProfileByAccountId(req.auth.account_id);
+      if (!profile) return res.status(404).json({ error: 'Profile not found' });
+      const file = await getMedicalFileById(req.params.fileId, profile.id);
+      if (!file) return res.status(404).json({ error: 'Medical file not found' });
+      const buf = Buffer.from(file.content_base64 || '', 'base64');
+      res.setHeader('Content-Type', file.mime_type);
+      res.setHeader('Content-Disposition', `inline; filename="${file.file_name.replace(/["\r\n]/g, '')}"`);
+      return res.send(buf);
+    } catch (err) {
+      return res.status(500).json({ error: err.message });
+    }
+  });
+
+  app.delete('/api/files/:fileId', requireAuth, async (req, res) => {
+    try {
+      const profile = await getProfileByAccountId(req.auth.account_id);
+      if (!profile) return res.status(404).json({ error: 'Profile not found' });
+      await deleteMedicalFile(req.params.fileId, profile.id);
+      return res.json({ deleted: true });
+    } catch (err) {
+      return res.status(500).json({ error: err.message });
+    }
+  });
+
   // --- SOS HISTORY ---
   app.get('/api/sos/history', requireAuth, async (req, res) => {
     try {
@@ -428,6 +612,126 @@ export function createApp() {
     return uuidMatch ? uuidMatch[0] : str.trim();
   }
 
+  function normalizeLocationInput(body = {}) {
+    const latNum = typeof body.latitude === 'number' && Number.isFinite(body.latitude) ? body.latitude : null;
+    const lngNum = typeof body.longitude === 'number' && Number.isFinite(body.longitude) ? body.longitude : null;
+    const accNum = typeof body.accuracy === 'number' && Number.isFinite(body.accuracy) ? body.accuracy : null;
+    const hasCoords = latNum !== null && lngNum !== null;
+    return {
+      latitude: latNum,
+      longitude: lngNum,
+      accuracy: accNum,
+      hasCoords,
+      location_status: hasCoords ? 'gps' : 'location_unavailable',
+      maps_url: hasCoords ? `https://maps.google.com/?q=${latNum},${lngNum}` : null
+    };
+  }
+
+  async function dispatchAndRecordSos({ profile, body = {} }) {
+    const loc = normalizeLocationInput(body);
+    const scannerRole = body.scanner_role === 'hospital' ? 'hospital' : 'bystander';
+    const resolvedMode =
+      body.mode === 'offline_sms_fallback'
+        ? 'offline_sms_fallback'
+        : loc.hasCoords
+          ? 'online_api'
+          : 'location_unavailable';
+
+    const timestamp = body.triggered_at || new Date().toISOString();
+    const alertId = body.alert_id || crypto.randomUUID();
+
+    const existingAlert = await getSosAlertById(alertId);
+    if (existingAlert) {
+      return {
+        statusCode: 200,
+        payload: {
+          deduplicated: true,
+          alert: {
+            ...existingAlert,
+            sms_recipients: JSON.parse(existingAlert.sms_recipients || '[]')
+          }
+        }
+      };
+    }
+
+    const messageBody = buildSosMessage({
+      profile,
+      latitude: loc.latitude,
+      longitude: loc.longitude,
+      accuracy: loc.accuracy,
+      mode: resolvedMode,
+      scannerRole,
+      timestamp
+    });
+
+    const [dispatchResult, callResult] = await Promise.all([
+      dispatchSmsToContacts({
+        contacts: profile.emergency_contacts,
+        messageBody
+      }),
+      dispatchAutomatedEmergencyCall({
+        profile,
+        contacts: profile.emergency_contacts,
+        latitude: loc.latitude,
+        longitude: loc.longitude
+      })
+    ]);
+
+    await insertSosAlert({
+      alert_id: alertId,
+      user_id: profile.id,
+      latitude: loc.latitude,
+      longitude: loc.longitude,
+      accuracy: loc.accuracy,
+      mode: resolvedMode,
+      sms_status: dispatchResult.status,
+      sms_recipients: dispatchResult.results,
+      message_body: messageBody,
+      triggered_by: body.triggered_by || 'scan_auto',
+      scanner_role: scannerRole,
+      triggered_at: timestamp
+    });
+
+    // Only expose top 2 contacts in unauthenticated bystander SMS/tel links
+    const publicContacts = (profile.emergency_contacts || []).slice(0, 2);
+    const numbers = publicContacts.map((c) => c.phone_number).filter(Boolean).join(',');
+    const smsUri = numbers ? `sms:${numbers}?body=${encodeURIComponent(messageBody)}` : null;
+    const primaryPhone = publicContacts[0]?.phone_number || null;
+
+    return {
+      statusCode: 201,
+      payload: {
+        alert: {
+          alert_id: alertId,
+          user_id: profile.id,
+          latitude: loc.latitude,
+          longitude: loc.longitude,
+          accuracy: loc.accuracy,
+          location_source: loc.location_status,
+          mode: resolvedMode,
+          sms_status: dispatchResult.status,
+          sms_recipients: dispatchResult.results.slice(0, 2),
+          call_status: callResult.status,
+          call_target: callResult.target
+            ? {
+                name: callResult.target.name,
+                relationship: callResult.target.relationship,
+                phone_number: callResult.target.phone_number
+              }
+            : null,
+          call_provider: callResult.provider,
+          message_body: messageBody,
+          triggered_by: body.triggered_by || 'scan_auto',
+          scanner_role: scannerRole,
+          triggered_at: timestamp
+        },
+        maps_url: loc.maps_url,
+        sms_uri: smsUri,
+        tel_uri: primaryPhone ? `tel:${primaryPhone}` : null
+      }
+    };
+  }
+
   // --- PUBLIC BYSTANDER EMERGENCY VIEW & AUTO-SOS DISPATCH ---
   app.get('/api/sos/:id', async (req, res) => {
     try {
@@ -441,104 +745,240 @@ export function createApp() {
     }
   });
 
-  app.post('/api/sos/:id/trigger', async (req, res) => {
+  app.post('/api/sos/:id/trigger', sosTriggerRateLimiter, async (req, res) => {
     try {
       const profile = await getProfileById(extractProfileId(req.params.id));
       if (!profile) {
         return res.status(404).json({ error: 'Emergency medical profile not found' });
       }
 
-      const { latitude, longitude, accuracy, mode, triggered_by, alert_id, triggered_at } = req.body || {};
-      const latNum = typeof latitude === 'number' && Number.isFinite(latitude) ? latitude : null;
-      const lngNum = typeof longitude === 'number' && Number.isFinite(longitude) ? longitude : null;
-      const accNum = typeof accuracy === 'number' && Number.isFinite(accuracy) ? accuracy : null;
-      const locationSource = latNum !== null && lngNum !== null ? 'gps' : 'unavailable';
+      const result = await dispatchAndRecordSos({ profile, body: req.body || {} });
+      return res.status(result.statusCode).json(result.payload);
+    } catch (err) {
+      return res.status(500).json({ error: err.message || 'SOS dispatch failed' });
+    }
+  });
 
-      const resolvedMode =
-        mode === 'offline_sms_fallback'
-          ? 'offline_sms_fallback'
-          : latNum !== null && lngNum !== null
-            ? 'online_api'
-            : 'location_unavailable';
+  // --- HOSPITAL AUTHENTICATION, UNLOCK & AUDIT LOGS ---
+  app.post('/api/hospital/register', authRateLimiter, async (req, res) => {
+    try {
+      const { hospital_id, hospital_name, email, phone, license_number, password } = req.body || {};
+      if (!hospital_name || !email || !password) {
+        return res.status(400).json({ error: 'Hospital name, email, and password/PIN are required' });
+      }
+      if (String(password).length < 6) {
+        return res.status(400).json({ error: 'Password/PIN must be at least 6 characters' });
+      }
+      const cleanEmail = String(email).trim().toLowerCase();
+      if (await findHospitalByEmail(cleanEmail)) {
+        return res.status(409).json({ error: 'A hospital with this email is already registered' });
+      }
+      if (hospital_id && (await findHospitalById(hospital_id))) {
+        return res.status(409).json({ error: 'This Hospital ID is already taken' });
+      }
 
-      const timestamp = triggered_at || new Date().toISOString();
-      const alertId = alert_id || crypto.randomUUID();
+      const hospital = await createHospitalAccount({
+        hospital_id,
+        hospital_name,
+        email: cleanEmail,
+        phone,
+        license_number,
+        password
+      });
 
-      const existingAlert = await getSosAlertById(alertId);
-      if (existingAlert) {
-        return res.json({
-          deduplicated: true,
-          alert: {
-            ...existingAlert,
-            sms_recipients: JSON.parse(existingAlert.sms_recipients || '[]')
-          }
+      const token = signToken({
+        role: 'hospital',
+        hospital_id: hospital.hospital_id,
+        hospital_name: hospital.hospital_name
+      });
+      return res.status(201).json({ token, hospital });
+    } catch (err) {
+      return res.status(500).json({ error: err.message || 'Hospital registration failed' });
+    }
+  });
+
+  app.post('/api/hospital/login', authRateLimiter, async (req, res) => {
+    try {
+      const { hospital_id, password } = req.body || {};
+      if (!hospital_id || !password) {
+        return res.status(400).json({ error: 'Hospital ID and password/PIN are required' });
+      }
+      const normHospitalId = String(hospital_id).trim().toUpperCase();
+      const lockKey = `hospital:${normHospitalId}`;
+      const lockState = loginGuard.checkLocked(lockKey);
+      if (lockState.locked) {
+        res.setHeader('Retry-After', String(lockState.retryAfterSeconds));
+        return res.status(429).json({
+          error: `Hospital login temporarily locked due to repeated failures. Retry in ${lockState.retryAfterSeconds}s.`,
+          retry_after_seconds: lockState.retryAfterSeconds
         });
       }
 
-      const messageBody = buildSosMessage({
-        profile,
-        latitude: latNum,
-        longitude: lngNum,
-        accuracy: accNum,
-        mode: resolvedMode,
-        timestamp
+      const row = await findHospitalById(normHospitalId);
+      if (!row || !verifyPassword(String(password), row.password_hash)) {
+        loginGuard.recordFailure(lockKey);
+        return res.status(401).json({ error: 'Invalid Hospital ID or password/PIN' });
+      }
+      if (!row.verified) {
+        return res.status(403).json({ error: 'Hospital account is inactive or pending verification' });
+      }
+      loginGuard.clearFailures(lockKey);
+      const hospital = sanitizeHospital(row);
+      const token = signToken({
+        role: 'hospital',
+        hospital_id: hospital.hospital_id,
+        hospital_name: hospital.hospital_name
       });
+      return res.json({ token, hospital });
+    } catch (err) {
+      return res.status(500).json({ error: err.message || 'Hospital login failed' });
+    }
+  });
 
-      const [dispatchResult, callResult] = await Promise.all([
-        dispatchSmsToContacts({
-          contacts: profile.emergency_contacts,
-          messageBody
-        }),
-        dispatchAutomatedEmergencyCall({
-          profile,
-          contacts: profile.emergency_contacts,
-          latitude: latNum,
-          longitude: lngNum
-        })
-      ]);
+  app.get('/api/hospital/me', requireHospitalAuth, async (req, res) => {
+    try {
+      const row = await findHospitalById(req.hospitalAuth.hospital_id);
+      if (!row) return res.status(404).json({ error: 'Hospital account not found' });
+      return res.json({ hospital: sanitizeHospital(row) });
+    } catch (err) {
+      return res.status(500).json({ error: err.message });
+    }
+  });
 
-      await insertSosAlert({
-        alert_id: alertId,
-        user_id: profile.id,
-        latitude: latNum,
-        longitude: lngNum,
-        accuracy: accNum,
-        mode: resolvedMode,
-        sms_status: dispatchResult.status,
-        sms_recipients: dispatchResult.results,
-        message_body: messageBody,
-        triggered_by: triggered_by || 'scan_auto',
-        triggered_at: timestamp
-      });
-
-      const numbers = profile.emergency_contacts.map((c) => c.phone_number).filter(Boolean).join(',');
-      const smsUri = numbers ? `sms:${numbers}?body=${encodeURIComponent(messageBody)}` : null;
-      const primaryPhone = profile.emergency_contacts[0]?.phone_number || null;
-
-      return res.status(201).json({
-        alert: {
-          alert_id: alertId,
-          user_id: profile.id,
-          latitude: latNum,
-          longitude: lngNum,
-          accuracy: accNum,
-          location_source: locationSource,
-          mode: resolvedMode,
-          sms_status: dispatchResult.status,
-          sms_recipients: dispatchResult.results,
-          call_status: callResult.status,
-          call_target: callResult.target,
-          call_provider: callResult.provider,
-          message_body: messageBody,
-          triggered_by: triggered_by || 'scan_auto',
-          triggered_at: timestamp
-        },
-        maps_url: latNum !== null && lngNum !== null ? `https://maps.google.com/?q=${latNum},${lngNum}` : null,
-        sms_uri: smsUri,
-        tel_uri: primaryPhone ? `tel:${primaryPhone}` : null
+  app.get('/api/hospital/logs', requireHospitalAuth, async (req, res) => {
+    try {
+      const logs = await getHospitalAccessLogsByHospital(req.hospitalAuth.hospital_id);
+      return res.json({
+        logs: logs.map((l) => ({
+          ...l,
+          maps_url:
+            l.latitude !== null && l.longitude !== null
+              ? `https://maps.google.com/?q=${l.latitude},${l.longitude}`
+              : null
+        }))
       });
     } catch (err) {
-      return res.status(500).json({ error: err.message || 'SOS dispatch failed' });
+      return res.status(500).json({ error: err.message });
+    }
+  });
+
+  app.post('/api/hospital/patient/:id/unlock', hospitalUnlockRateLimiter, async (req, res) => {
+    try {
+      let hospital = null;
+      let hospitalToken = null;
+
+      // Authenticate via Bearer hospital JWT OR Hospital ID + Password/PIN
+      const authHeader = req.headers.authorization || '';
+      const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
+      if (bearerToken) {
+        const decoded = verifyToken(bearerToken);
+        if (decoded && decoded.role === 'hospital' && decoded.hospital_id) {
+          const row = await findHospitalById(decoded.hospital_id);
+          if (row && row.verified) {
+            hospital = sanitizeHospital(row);
+            hospitalToken = bearerToken;
+          }
+        }
+      }
+
+      if (!hospital) {
+        const { hospital_id, password } = req.body || {};
+        if (!hospital_id || !password) {
+          return res.status(401).json({ error: 'Valid Hospital ID and password/PIN are required to unlock records' });
+        }
+        const normHospitalId = String(hospital_id).trim().toUpperCase();
+        const lockKey = `hospital:${normHospitalId}`;
+        const lockState = loginGuard.checkLocked(lockKey);
+        if (lockState.locked) {
+          res.setHeader('Retry-After', String(lockState.retryAfterSeconds));
+          return res.status(429).json({
+            error: `Hospital access temporarily locked due to repeated failures. Retry in ${lockState.retryAfterSeconds}s.`,
+            retry_after_seconds: lockState.retryAfterSeconds
+          });
+        }
+
+        const row = await findHospitalById(normHospitalId);
+        if (!row || !verifyPassword(String(password), row.password_hash)) {
+          loginGuard.recordFailure(lockKey);
+          return res.status(401).json({ error: 'Invalid Hospital ID or password/PIN' });
+        }
+        if (!row.verified) {
+          return res.status(403).json({ error: 'Hospital account is inactive' });
+        }
+        loginGuard.clearFailures(lockKey);
+        hospital = sanitizeHospital(row);
+        hospitalToken = signToken({
+          role: 'hospital',
+          hospital_id: hospital.hospital_id,
+          hospital_name: hospital.hospital_name
+        });
+      }
+
+      const profile = await getProfileById(extractProfileId(req.params.id));
+      if (!profile) {
+        return res.status(404).json({ error: 'Patient medical profile not found' });
+      }
+
+      const loc = normalizeLocationInput(req.body || {});
+      const accessMethod = ['sos_unlock', 'hospital_dashboard_lookup', 'hospital_qr_scan'].includes(
+        req.body?.access_method
+      )
+        ? req.body.access_method
+        : 'sos_unlock';
+
+      const accessLog = await recordHospitalAccessLog({
+        hospital_id: hospital.hospital_id,
+        hospital_name: hospital.hospital_name,
+        user_id: profile.id,
+        patient_name: profile.full_name,
+        access_method: accessMethod,
+        latitude: loc.latitude,
+        longitude: loc.longitude,
+        accuracy: loc.accuracy,
+        location_status: loc.location_status
+      });
+
+      let sosAlert = null;
+      if (req.body?.trigger_sos) {
+        const sosResult = await dispatchAndRecordSos({
+          profile,
+          body: {
+            ...(req.body || {}),
+            scanner_role: 'hospital',
+            triggered_by: accessMethod === 'hospital_qr_scan' ? 'hospital_qr_scan' : 'hospital_lookup'
+          }
+        });
+        sosAlert = sosResult.payload.alert;
+      }
+
+      const files = await listMedicalFilesByUser(profile.id);
+      return res.json({
+        hospital,
+        hospital_token: hospitalToken,
+        patient: formatHospitalEmergencyProfile(profile),
+        medical_files: files,
+        access_log: {
+          ...accessLog,
+          maps_url: loc.maps_url
+        },
+        ...(sosAlert ? { sos_alert: sosAlert } : {})
+      });
+    } catch (err) {
+      return res.status(500).json({ error: err.message || 'Hospital unlock failed' });
+    }
+  });
+
+  app.get('/api/hospital/patient/:id/files/:fileId', requireHospitalAuth, async (req, res) => {
+    try {
+      const profileId = extractProfileId(req.params.id);
+      const file = await getMedicalFileById(req.params.fileId, profileId);
+      if (!file) return res.status(404).json({ error: 'Medical file not found' });
+      const buf = Buffer.from(file.content_base64 || '', 'base64');
+      res.setHeader('Content-Type', file.mime_type);
+      res.setHeader('Content-Disposition', `inline; filename="${file.file_name.replace(/["\r\n]/g, '')}"`);
+      return res.send(buf);
+    } catch (err) {
+      return res.status(500).json({ error: err.message });
     }
   });
 

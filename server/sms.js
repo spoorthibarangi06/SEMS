@@ -3,7 +3,7 @@
  * Supports Twilio (SMS + Voice Call TwiML), Fast2SMS, MSG91, generic webhook, and built-in local gateway.
  */
 
-export function buildSosMessage({ profile, latitude, longitude, accuracy, mode, timestamp }) {
+export function buildSosMessage({ profile, latitude, longitude, accuracy, mode, scannerRole, timestamp }) {
   const timeStr = new Date(timestamp || Date.now()).toLocaleString('en-IN', {
     dateStyle: 'short',
     timeStyle: 'short'
@@ -13,20 +13,17 @@ export function buildSosMessage({ profile, latitude, longitude, accuracy, mode, 
   const mapUrl = hasCoords ? `https://maps.google.com/?q=${latitude.toFixed(6)},${longitude.toFixed(6)}` : null;
   const coordsLine = hasCoords
     ? `Location: ${latitude.toFixed(6)}, ${longitude.toFixed(6)}${accuracy ? ` (±${Math.round(accuracy)}m)` : ''}\nMap: ${mapUrl}`
-    : 'Location: GPS unavailable (bystander location denied/weak signal)';
-
-  const criticalAllergies =
-    profile.allergies && profile.allergies.length > 0
-      ? `Allergies: ${profile.allergies.slice(0, 3).join(', ')}`
-      : 'Allergies: None listed';
+    : 'Location: GPS unavailable (location denied/weak signal)';
 
   const blood = profile.blood_group ? `Blood: ${profile.blood_group}` : 'Blood: Unknown';
+  const agePart = profile.age ? ` | Age: ${profile.age}` : '';
+  const roleLabel = scannerRole === 'hospital' ? 'Hospital Scan' : 'Bystander Scan';
 
   return [
     `[SEMS EMERGENCY SOS] ${profile.full_name} needs urgent help!`,
-    `${blood} | ${criticalAllergies}`,
+    `${blood}${agePart}`,
     coordsLine,
-    `Trigger: ${mode === 'offline_sms_fallback' ? 'Offline SMS Fallback' : 'QR Scan Auto-SOS'} @ ${timeStr}`
+    `Trigger: ${mode === 'offline_sms_fallback' ? 'Offline SMS Fallback' : 'QR Scan Auto-SOS'} (${roleLabel}) @ ${timeStr}`
   ].join('\n');
 }
 
@@ -191,8 +188,8 @@ export async function dispatchAutomatedEmergencyCall({ profile, contacts, latitu
   const provider = (process.env.SMS_PROVIDER || 'mock').toLowerCase();
   const hasCoords = Number.isFinite(latitude) && Number.isFinite(longitude);
   const spokenSummary = `Urgent SEMS Emergency Alert. ${profile.full_name} needs immediate medical assistance. Blood group is ${profile.blood_group || 'unknown'}. ${
-    profile.allergies?.length ? `Known allergies: ${profile.allergies.slice(0, 3).join(', ')}.` : ''
-  } ${hasCoords ? `GPS coordinates ${latitude.toFixed(4)}, ${longitude.toFixed(4)} have been sent by SMS.` : 'Check your SMS for emergency details.'}`;
+    hasCoords ? `GPS coordinates ${latitude.toFixed(4)}, ${longitude.toFixed(4)} have been sent by SMS.` : 'Check your SMS for emergency details.'
+  }`;
 
   if (
     provider === 'twilio' &&

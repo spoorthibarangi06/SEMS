@@ -17,7 +17,10 @@ import {
   KeyRound,
   Smartphone,
   ShieldCheck,
-  Edit3
+  Edit3,
+  FileText,
+  Upload,
+  History
 } from 'lucide-react';
 import {
   exportStandardQrPng,
@@ -32,11 +35,12 @@ import {
   renderKeychainTagCanvas
 } from '../utils/qrExports.js';
 import { cacheEmergencyProfile } from '../utils/offlineDb.js';
+import { openProtectedMedicalFile, formatBytes } from '../utils/fileHelper.js';
 
 const BLOOD_GROUPS = ['A+', 'A-', 'B+', 'B-', 'AB+', 'AB-', 'O+', 'O-'];
 
 export default function DashboardPage({ token, profile, setProfile, onLogout, navigate }) {
-  const [tab, setTab] = useState('profile'); // 'profile' | 'contacts' | 'qr' | 'alerts'
+  const [tab, setTab] = useState('profile'); // 'profile' | 'contacts' | 'files' | 'qr' | 'alerts'
   const [statusMsg, setStatusMsg] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
   const [saving, setSaving] = useState(false);
@@ -68,8 +72,11 @@ export default function DashboardPage({ token, profile, setProfile, onLogout, na
   const [walletPreview, setWalletPreview] = useState('');
   const [keychainPreview, setKeychainPreview] = useState('');
 
-  // Alerts history
+  // Alerts history, encrypted files & hospital access logs
   const [alerts, setAlerts] = useState([]);
+  const [medicalFiles, setMedicalFiles] = useState([]);
+  const [accessLogs, setAccessLogs] = useState([]);
+  const [uploadingFile, setUploadingFile] = useState(false);
 
   useEffect(() => {
     if (!profile) return;
@@ -90,6 +97,10 @@ export default function DashboardPage({ token, profile, setProfile, onLogout, na
   useEffect(() => {
     if (tab === 'qr') fetchQrData();
     if (tab === 'alerts') fetchAlerts();
+    if (tab === 'files') {
+      fetchMedicalFiles();
+      fetchAccessLogs();
+    }
   }, [tab, profile?.updated_at]);
 
   async function apiFetch(url, options = {}) {
@@ -128,6 +139,68 @@ export default function DashboardPage({ token, profile, setProfile, onLogout, na
     try {
       const data = await apiFetch('/api/sos/history');
       setAlerts(data.alerts || []);
+    } catch (err) {
+      setErrorMsg(err.message);
+    }
+  }
+
+  async function fetchMedicalFiles() {
+    try {
+      const data = await apiFetch('/api/files');
+      setMedicalFiles(data.files || []);
+    } catch (err) {
+      setErrorMsg(err.message);
+    }
+  }
+
+  async function fetchAccessLogs() {
+    try {
+      const data = await apiFetch('/api/profile/access-logs');
+      setAccessLogs(data.logs || []);
+    } catch (err) {
+      setErrorMsg(err.message);
+    }
+  }
+
+  async function handleMedicalFileUpload(e) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (file.size > 5 * 1024 * 1024) {
+      setErrorMsg('File exceeds 5 MB limit.');
+      return;
+    }
+    setErrorMsg('');
+    setStatusMsg('');
+    setUploadingFile(true);
+    try {
+      const base64DataUrl = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result));
+        reader.onerror = () => reject(new Error('Failed to read file'));
+        reader.readAsDataURL(file);
+      });
+      await apiFetch('/api/files', {
+        method: 'POST',
+        body: JSON.stringify({
+          file_name: file.name,
+          mime_type: file.type || 'application/pdf',
+          content_base64: base64DataUrl
+        })
+      });
+      await fetchMedicalFiles();
+      setStatusMsg(`Encrypted "${file.name}" with AES-256-GCM (Hospital-ID protected).`);
+    } catch (err) {
+      setErrorMsg(err.message);
+    } finally {
+      setUploadingFile(false);
+    }
+  }
+
+  async function handleDeleteMedicalFile(fileId) {
+    try {
+      await apiFetch(`/api/files/${fileId}`, { method: 'DELETE' });
+      setMedicalFiles((prev) => prev.filter((f) => f.file_id !== fileId));
     } catch (err) {
       setErrorMsg(err.message);
     }
@@ -354,6 +427,9 @@ export default function DashboardPage({ token, profile, setProfile, onLogout, na
         </button>
         <button className={`tab ${tab === 'contacts' ? 'active' : ''}`} onClick={() => setTab('contacts')}>
           <Users size={16} /> Contacts ({profile.emergency_contacts?.length || 0})
+        </button>
+        <button className={`tab ${tab === 'files' ? 'active' : ''}`} onClick={() => setTab('files')}>
+          <FileText size={16} /> Files &amp; Audit
         </button>
         <button className={`tab ${tab === 'qr' ? 'active' : ''}`} onClick={() => setTab('qr')}>
           <QrCode size={16} /> QR Code &amp; Exports
@@ -631,15 +707,143 @@ export default function DashboardPage({ token, profile, setProfile, onLogout, na
         </div>
       )}
 
-      {/* TAB 3: QR CODE & EXPORT TEMPLATES */}
+      {/* TAB 3: ENCRYPTED MEDICAL FILES & HOSPITAL ACCESS AUDIT LOG */}
+      {tab === 'files' && (
+        <div style={{ display: 'grid', gap: '1.25rem' }}>
+          <div className="card">
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.75rem', marginBottom: '0.75rem' }}>
+              <div>
+                <h3 style={{ margin: 0 }}>Encrypted Medical Files (Hospital-Only)</h3>
+                <p style={{ margin: '0.2rem 0 0', color: 'var(--text-muted)', fontSize: '0.88rem' }}>
+                  Upload prescriptions, lab reports, or discharge summaries (PDF, PNG, JPG &mdash; max 5 MB). Encrypted
+                  with AES-256-GCM; hidden from public QR scans and accessible only with verified Hospital ID.
+                </p>
+              </div>
+              <label className="btn btn-primary btn-sm" style={{ cursor: 'pointer', background: '#1d4ed8' }}>
+                <Upload size={16} /> {uploadingFile ? 'Encrypting...' : 'Upload Medical File'}
+                <input
+                  type="file"
+                  accept="application/pdf,image/png,image/jpeg"
+                  hidden
+                  disabled={uploadingFile}
+                  onChange={handleMedicalFileUpload}
+                />
+              </label>
+            </div>
+
+            {medicalFiles.length === 0 ? (
+              <p style={{ color: 'var(--text-muted)', margin: 0 }}>No medical files uploaded yet.</p>
+            ) : (
+              <div style={{ display: 'grid', gap: '0.6rem' }}>
+                {medicalFiles.map((f) => (
+                  <div
+                    key={f.file_id}
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      flexWrap: 'wrap',
+                      gap: '0.6rem',
+                      padding: '0.8rem 0.9rem',
+                      border: '1px solid var(--border)',
+                      borderRadius: '12px',
+                      background: 'var(--bg)'
+                    }}
+                  >
+                    <div>
+                      <strong>{f.file_name}</strong>
+                      <div style={{ fontSize: '0.82rem', color: 'var(--text-muted)' }}>
+                        {f.mime_type} &bull; {formatBytes(f.size_bytes)} &bull;{' '}
+                        {new Date(f.uploaded_at).toLocaleString()}
+                      </div>
+                    </div>
+                    <div style={{ display: 'flex', gap: '0.45rem' }}>
+                      <button
+                        type="button"
+                        className="btn btn-outline btn-sm"
+                        onClick={() => openProtectedMedicalFile(`/api/files/${f.file_id}`, token, f.file_name)}
+                      >
+                        <Download size={15} /> View
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-outline btn-sm"
+                        style={{ color: 'var(--emergency)' }}
+                        onClick={() => handleDeleteMedicalFile(f.file_id)}
+                      >
+                        <Trash2 size={15} />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="card">
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.9rem' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
+                <History size={19} color="#1d4ed8" />
+                <h3 style={{ margin: 0 }}>Hospital Access Audit Log</h3>
+              </div>
+              <button type="button" className="btn btn-outline btn-sm" onClick={fetchAccessLogs}>
+                Refresh
+              </button>
+            </div>
+            {accessLogs.length === 0 ? (
+              <p style={{ color: 'var(--text-muted)', margin: 0 }}>
+                No hospital has unlocked your encrypted medical record yet.
+              </p>
+            ) : (
+              <div style={{ display: 'grid', gap: '0.65rem' }}>
+                {accessLogs.map((l) => (
+                  <div
+                    key={l.log_id}
+                    style={{
+                      padding: '0.8rem 0.9rem',
+                      border: '1px solid var(--border)',
+                      borderRadius: '12px',
+                      background: 'var(--bg)'
+                    }}
+                  >
+                    <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.5rem' }}>
+                      <strong>
+                        {l.hospital_name} (<code>{l.hospital_id}</code>)
+                      </strong>
+                      <span className="chip chip-info">{l.access_method}</span>
+                    </div>
+                    <div style={{ fontSize: '0.84rem', color: 'var(--text-muted)', marginTop: '0.25rem' }}>
+                      {new Date(l.accessed_at).toLocaleString()} &bull; Scan Location:{' '}
+                      {l.latitude !== null && l.longitude !== null ? (
+                        <a
+                          href={l.maps_url}
+                          target="_blank"
+                          rel="noreferrer"
+                          style={{ color: 'var(--primary)', textDecoration: 'underline' }}
+                        >
+                          {l.latitude.toFixed(5)}, {l.longitude.toFixed(5)}
+                        </a>
+                      ) : (
+                        'location_unavailable'
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* TAB 4: QR CODE & EXPORT TEMPLATES */}
       {tab === 'qr' && (
         <div style={{ display: 'grid', gap: '1.25rem' }}>
           <div className="card">
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.75rem', marginBottom: '1rem' }}>
               <div>
-                <h3 style={{ margin: 0 }}>Dual-Payload Medical QR Generator</h3>
+                <h3 style={{ margin: 0 }}>Privacy-Protected Dual-Payload Medical QR</h3>
                 <p style={{ margin: '0.2rem 0 0', color: 'var(--text-muted)', fontSize: '0.88rem' }}>
-                  Error Correction: <strong>Level H (30% damage tolerance)</strong> &bull; Non-sequential UUID
+                  Public QR exposes only Name, Age, Blood Group &amp; Top 2 Contacts &bull; Allergies/Meds/Files require Hospital ID
                 </p>
               </div>
 
@@ -906,6 +1110,7 @@ export default function DashboardPage({ token, profile, setProfile, onLogout, na
                   <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.5rem' }}>
                     <strong>{new Date(a.triggered_at).toLocaleString()}</strong>
                     <div style={{ display: 'flex', gap: '0.4rem' }}>
+                      <span className="chip chip-neutral">{a.scanner_role || 'bystander'}</span>
                       <span className="chip chip-danger">{a.mode}</span>
                       <span className="chip chip-info">SMS: {a.sms_status}</span>
                     </div>
@@ -928,7 +1133,7 @@ export default function DashboardPage({ token, profile, setProfile, onLogout, na
                   {a.sms_recipients?.length > 0 && (
                     <div style={{ fontSize: '0.86rem', marginTop: '0.4rem' }}>
                       <strong>Sent To:</strong>{' '}
-                      {a.sms_recipients.map((r) => `${r.name} (${r.phone_number})`).join(', ')}
+                      {a.sms_recipients.map((r) => `${r.name} (${r.phone_masked || r.phone_number})`).join(', ')}
                     </div>
                   )}
                   <pre

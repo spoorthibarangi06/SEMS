@@ -1,5 +1,5 @@
-const SHELL_CACHE = 'sems-shell-v2';
-const DATA_CACHE = 'sems-data-v2';
+const SHELL_CACHE = 'sems-shell-v3';
+const DATA_CACHE = 'sems-data-v3';
 const APP_SHELL_URLS = ['/', '/index.html', '/manifest.json', '/icon.svg'];
 
 self.addEventListener('install', (event) => {
@@ -28,6 +28,7 @@ self.addEventListener('fetch', (event) => {
 
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return;
+  if (url.pathname.startsWith('/api/hospital/') || url.pathname.startsWith('/api/files')) return;
 
   // Cache bystander emergency API payloads with network-first fallback
   if (url.pathname.startsWith('/api/sos/') && !url.pathname.endsWith('/trigger')) {

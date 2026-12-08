@@ -7,33 +7,33 @@ import {
   ArrowRight,
   AlertCircle,
   PhoneCall,
-  AlertTriangle,
+  MessageSquare,
+  MapPin,
+  ExternalLink,
+  ShieldCheck,
   WifiOff
 } from 'lucide-react';
+import { captureCurrentPosition, buildClientSosMessage, buildSmsUri } from '../utils/sosDispatcher.js';
 
 function parseOfflinePayloadLocally(rawText) {
   const trimmed = String(rawText || '').trim();
   if (!trimmed) return null;
 
-  // 1) Structured JSON payload
+  // 1) Structured JSON payload (strictly minimal non-sensitive fields + top 2 contacts)
   if (trimmed.startsWith('{')) {
     try {
       const obj = JSON.parse(trimmed);
-      if (obj.type === 'SEMS_EMERGENCY_MEDICAL_ID' || obj.patient_name) {
+      if (obj.type === 'SEMS_EMERGENCY_MINIMAL_ID' || obj.type === 'SEMS_EMERGENCY_MEDICAL_ID' || obj.patient_name) {
+        const contacts = Array.isArray(obj.emergency_contacts)
+          ? obj.emergency_contacts.slice(0, 2)
+          : obj.emergency_contact_number
+            ? [{ name: obj.emergency_contact_name || 'Emergency Contact', relationship: 'ICE', phone_number: obj.emergency_contact_number }]
+            : [];
         return {
           patient_name: obj.patient_name || 'Unknown',
           age: obj.age || 'Not specified',
           blood_group: obj.blood_group || 'Unknown',
-          allergies: Array.isArray(obj.allergies) ? obj.allergies.join(', ') : obj.allergies || 'None listed',
-          medical_conditions: Array.isArray(obj.medical_conditions)
-            ? obj.medical_conditions.join(', ')
-            : obj.medical_conditions || 'None listed',
-          current_medications: Array.isArray(obj.current_medications)
-            ? obj.current_medications.join(', ')
-            : obj.current_medications || 'None listed',
-          emergency_contact_name: obj.emergency_contact_name || 'Not set',
-          emergency_contact_number: obj.emergency_contact_number || '',
-          emergency_instructions: obj.emergency_instructions || 'None listed'
+          contacts
         };
       }
     } catch {
@@ -41,8 +41,8 @@ function parseOfflinePayloadLocally(rawText) {
     }
   }
 
-  // 2) Structured Text payload
-  if (trimmed.includes('EMERGENCY MEDICAL ID')) {
+  // 2) Structured Text payload (privacy-preserving: ignores any sensitive medical lines)
+  if (trimmed.includes('SEMS EMERGENCY')) {
     const getField = (prefixes) => {
       for (const prefix of prefixes) {
         const line = trimmed.split('\n').find((l) => l.startsWith(`${prefix}:`));
@@ -50,44 +50,46 @@ function parseOfflinePayloadLocally(rawText) {
       }
       return '';
     };
+    const contacts = [];
+    const c1Name = getField(['Emergency Contact 1', 'Emergency Contact Name', 'ICE Call', 'ICE']);
+    const c1Phone = getField(['Emergency Phone 1', 'Emergency Contact Number']);
+    if (c1Name || c1Phone) {
+      contacts.push({ name: c1Name || 'Emergency Contact 1', relationship: 'Priority 1', phone_number: c1Phone });
+    }
+    const c2Name = getField(['Emergency Contact 2']);
+    const c2Phone = getField(['Emergency Phone 2']);
+    if (c2Name || c2Phone) {
+      contacts.push({ name: c2Name || 'Emergency Contact 2', relationship: 'Priority 2', phone_number: c2Phone });
+    }
     return {
       patient_name: getField(['Patient Name', 'Name']) || 'Unknown',
       age: getField(['Age']) || 'Not specified',
       blood_group: getField(['Blood Group', 'Blood']) || 'Unknown',
-      allergies: getField(['Allergies']) || 'None listed',
-      medical_conditions: getField(['Medical Conditions', 'Conditions']) || 'None listed',
-      current_medications: getField(['Current Medications', 'Meds']) || 'None listed',
-      emergency_contact_name: getField(['Emergency Contact Name', 'ICE Call', 'ICE']) || 'Not set',
-      emergency_contact_number:
-        getField(['Emergency Contact Number']) ||
-        ((getField(['ICE Call', 'ICE']).match(/([+\d][\d\s-]{6,})/) || [])[1] || '').replace(/\s+/g, ''),
-      emergency_instructions: getField(['Emergency Instructions', 'Notes']) || 'None listed'
+      contacts: contacts.slice(0, 2)
     };
   }
 
-  // 3) vCard 3.0 payload
+  // 3) vCard 3.0 payload (only contact + blood group)
   if (trimmed.includes('BEGIN:VCARD')) {
     const lines = trimmed.split(/\r?\n/);
     const fnLine = lines.find((l) => l.startsWith('FN:'))?.slice(3) || 'Emergency Contact';
-    const telLine = lines.find((l) => l.startsWith('TEL'))?.split(':')[1] || '';
-    const noteLine = lines.find((l) => l.startsWith('NOTE:'))?.slice(5) || '';
+    const telLines = lines.filter((l) => l.startsWith('TEL')).slice(0, 2);
     return {
       patient_name: fnLine.replace(/^ICE\s*-\s*/i, ''),
-      age: 'See notes',
-      blood_group: (fnLine.match(/\(([^)]+)\)/) || [])[1] || 'See notes',
-      allergies: noteLine,
-      medical_conditions: 'Included in offline vCard details',
-      current_medications: 'Included in offline vCard details',
-      emergency_contact_name: fnLine,
-      emergency_contact_number: telLine,
-      emergency_instructions: noteLine
+      age: 'See ID',
+      blood_group: (fnLine.match(/\(([^)]+)\)/) || [])[1] || 'Unknown',
+      contacts: telLines.map((t, idx) => ({
+        name: `Emergency Contact ${idx + 1}`,
+        relationship: 'ICE',
+        phone_number: t.split(':')[1] || ''
+      }))
     };
   }
 
   return null;
 }
 
-export default function ScanPage({ navigate, demoProfileId }) {
+export default function ScanPage({ navigate, demoProfileId, hospitalToken = '' }) {
   const videoRef = useRef(null);
   const canvasRef = useRef(null);
   const streamRef = useRef(null);
@@ -98,8 +100,15 @@ export default function ScanPage({ navigate, demoProfileId }) {
   const [decodedText, setDecodedText] = useState('');
   const [offlineCard, setOfflineCard] = useState(null);
   const [manualInput, setManualInput] = useState('');
+  const [scanLocation, setScanLocation] = useState({
+    latitude: null,
+    longitude: null,
+    accuracy: null,
+    status: 'capturing'
+  });
 
   useEffect(() => {
+    captureCurrentPosition(4500).then(setScanLocation);
     return () => stopCamera();
   }, []);
 
@@ -112,47 +121,40 @@ export default function ScanPage({ navigate, demoProfileId }) {
     setScanning(false);
   }
 
-  function handleQrPayload(rawText) {
+  async function handleQrPayload(rawText) {
     if (!rawText) return;
     setDecodedText(rawText);
     stopCamera();
 
+    // Always capture/refresh scan GPS coordinates when any QR is scanned
+    const pos = await captureCurrentPosition(3500);
+    setScanLocation(pos);
+
     const urlMatch = rawText.match(/\/sos\/([a-f0-9-]{8,})(#d=[A-Za-z0-9\-_]+)?/i);
 
-    // If online and the QR includes a /sos/<uuid> link (including Dual-Mode Offline+Online QR),
-    // automatically open the full interactive Emergency View (Auto-SOS, Location, Call, SMS, Voice Assistant)
     if (navigator.onLine && urlMatch) {
       navigate(`/sos/${urlMatch[1]}${urlMatch[2] || ''}`);
       return;
     }
 
-    // If offline (or no URL in QR): decode structured Text / JSON / vCard locally with ZERO network calls
     const parsedOffline = parseOfflinePayloadLocally(rawText);
     if (parsedOffline) {
       setOfflineCard(parsedOffline);
       return;
     }
 
-    // Offline SMSTO QR
     if (rawText.startsWith('SMSTO:')) {
       const parts = rawText.slice(6).split(':');
       const phone = parts.shift();
-      const body = parts.join(':');
       setOfflineCard({
         patient_name: 'Emergency SMS Alert',
         age: '-',
         blood_group: 'SOS',
-        allergies: body,
-        medical_conditions: '-',
-        current_medications: '-',
-        emergency_contact_name: 'Emergency Contact',
-        emergency_contact_number: phone,
-        emergency_instructions: body
+        contacts: [{ name: 'Emergency Contact', relationship: 'ICE', phone_number: phone }]
       });
       return;
     }
 
-    // Fallback URL navigation
     if (urlMatch) {
       navigate(`/sos/${urlMatch[1]}${urlMatch[2] || ''}`);
     }
@@ -223,17 +225,60 @@ export default function ScanPage({ navigate, demoProfileId }) {
     img.src = URL.createObjectURL(file);
   }
 
+  const hasCoords = scanLocation.latitude !== null && scanLocation.longitude !== null;
+  const mapsUrl = hasCoords ? `https://maps.google.com/?q=${scanLocation.latitude},${scanLocation.longitude}` : null;
+
+  const offlineSmsHref = offlineCard?.contacts?.length
+    ? buildSmsUri(
+        offlineCard.contacts,
+        buildClientSosMessage({
+          profile: {
+            full_name: offlineCard.patient_name,
+            age: offlineCard.age,
+            blood_group: offlineCard.blood_group
+          },
+          latitude: scanLocation.latitude,
+          longitude: scanLocation.longitude,
+          accuracy: scanLocation.accuracy,
+          mode: 'offline_sms_fallback',
+          scannerRole: hospitalToken ? 'hospital' : 'bystander',
+          timestamp: new Date().toISOString()
+        })
+      )
+    : null;
+
   return (
     <div className="container-narrow" style={{ paddingTop: '1.5rem' }}>
       <div className="card">
         <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', marginBottom: '0.5rem' }}>
           <QrCode size={24} color="#dc2626" />
-          <h2 style={{ margin: 0 }}>Scan Emergency QR Code (Works Offline)</h2>
+          <h2 style={{ margin: 0 }}>Scan Emergency QR Code</h2>
         </div>
-        <p style={{ margin: '0 0 1.1rem', color: 'var(--text-muted)', fontSize: '0.92rem' }}>
-          Decodes Offline Structured Text, JSON, vCard, and SEMS URL QR codes locally with zero internet or backend
-          dependency.
+        <p style={{ margin: '0 0 1rem', color: 'var(--text-muted)', fontSize: '0.92rem' }}>
+          Captures live GPS location on every scan and reveals only minimal emergency identity &amp; top 2 contacts.
+          Full medical records require a verified Hospital ID.
         </p>
+
+        {/* Live Scan GPS Location Banner */}
+        <div className="alert-box alert-warn" style={{ marginBottom: '1rem' }}>
+          <MapPin size={17} />
+          {hasCoords ? (
+            <span>
+              <strong>Scan GPS Captured:</strong> {scanLocation.latitude.toFixed(5)},{' '}
+              {scanLocation.longitude.toFixed(5)}{' '}
+              {mapsUrl && (
+                <a href={mapsUrl} target="_blank" rel="noreferrer" style={{ textDecoration: 'underline', color: '#1d4ed8' }}>
+                  Open Maps <ExternalLink size={12} />
+                </a>
+              )}
+            </span>
+          ) : (
+            <span>
+              <strong>Scan GPS Status:</strong>{' '}
+              {scanLocation.status === 'capturing' ? 'Capturing device location...' : `location_unavailable (${scanLocation.status})`}
+            </span>
+          )}
+        </div>
 
         {error && (
           <div className="alert-box alert-error" style={{ marginBottom: '1rem' }}>
@@ -259,8 +304,14 @@ export default function ScanPage({ navigate, demoProfileId }) {
           </label>
 
           <button className="btn btn-primary" onClick={() => navigate(`/sos/${demoProfileId}`)}>
-            Open Demo Emergency View <ArrowRight size={17} />
+            Demo Emergency View <ArrowRight size={17} />
           </button>
+
+          {hospitalToken && (
+            <button className="btn btn-outline" onClick={() => navigate('/hospital/dashboard')}>
+              Hospital Scanner
+            </button>
+          )}
         </div>
 
         {scanning && (
@@ -284,7 +335,7 @@ export default function ScanPage({ navigate, demoProfileId }) {
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.75rem', gap: '0.75rem' }}>
               <div>
                 <div style={{ fontSize: '0.75rem', fontWeight: 800, color: '#fca5a5', display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
-                  <WifiOff size={14} /> OFFLINE QR MEDICAL DATA (ZERO NETWORK)
+                  <WifiOff size={14} /> MINIMAL OFFLINE EMERGENCY ID
                 </div>
                 <h3 style={{ margin: '0.2rem 0 0', fontSize: '1.45rem' }}>{offlineCard.patient_name}</h3>
                 <div style={{ color: '#cbd5e1', fontSize: '0.9rem' }}>Age: {offlineCard.age}</div>
@@ -295,34 +346,46 @@ export default function ScanPage({ navigate, demoProfileId }) {
               </div>
             </div>
 
-            <div style={{ display: 'grid', gap: '0.55rem', fontSize: '0.94rem' }}>
-              <div style={{ background: '#2a1215', padding: '0.65rem 0.8rem', borderRadius: '10px', border: '1px solid #ef4444' }}>
-                <strong style={{ color: '#fca5a5', display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
-                  <AlertTriangle size={15} /> Allergies:
-                </strong>{' '}
-                {offlineCard.allergies}
-              </div>
-              <div style={{ background: '#1e293b', padding: '0.65rem 0.8rem', borderRadius: '10px' }}>
-                <strong style={{ color: '#fde68a' }}>Medical Conditions:</strong> {offlineCard.medical_conditions}
-              </div>
-              <div style={{ background: '#1e293b', padding: '0.65rem 0.8rem', borderRadius: '10px' }}>
-                <strong style={{ color: '#93c5fd' }}>Current Medications:</strong> {offlineCard.current_medications}
-              </div>
-              <div style={{ background: '#1e293b', padding: '0.65rem 0.8rem', borderRadius: '10px' }}>
-                <strong style={{ color: '#e2e8f0' }}>Emergency Instructions:</strong> {offlineCard.emergency_instructions}
-              </div>
-              <div style={{ background: '#052e16', padding: '0.75rem 0.85rem', borderRadius: '10px', border: '1px solid #22c55e', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.6rem' }}>
-                <div>
-                  <div style={{ fontSize: '0.76rem', color: '#86efac', fontWeight: 700 }}>EMERGENCY CONTACT</div>
-                  <strong>{offlineCard.emergency_contact_name}</strong>
-                  {offlineCard.emergency_contact_number ? ` — ${offlineCard.emergency_contact_number}` : ''}
+            <div style={{ background: '#1e293b', padding: '0.7rem 0.85rem', borderRadius: '10px', marginBottom: '0.7rem', fontSize: '0.88rem', color: '#93c5fd', display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
+              <ShieldCheck size={16} /> Sensitive allergies, medications &amp; medical files are locked (Hospital ID required online).
+            </div>
+
+            {offlineSmsHref && (
+              <a href={offlineSmsHref} className="btn btn-emergency btn-full" style={{ marginBottom: '0.75rem' }}>
+                <MessageSquare size={18} /> Send Offline SOS SMS with Scan Location
+              </a>
+            )}
+
+            <div style={{ display: 'grid', gap: '0.55rem' }}>
+              {(offlineCard.contacts || []).map((c, idx) => (
+                <div
+                  key={idx}
+                  style={{
+                    background: '#052e16',
+                    padding: '0.75rem 0.85rem',
+                    borderRadius: '10px',
+                    border: '1px solid #22c55e',
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    flexWrap: 'wrap',
+                    gap: '0.6rem'
+                  }}
+                >
+                  <div>
+                    <div style={{ fontSize: '0.74rem', color: '#86efac', fontWeight: 700 }}>
+                      PRIORITY CONTACT #{idx + 1}
+                    </div>
+                    <strong>{c.name}</strong>
+                    {c.phone_number ? ` — ${c.phone_number}` : ''}
+                  </div>
+                  {c.phone_number && (
+                    <a href={`tel:${c.phone_number}`} className="btn btn-success btn-sm">
+                      <PhoneCall size={15} /> Call Now
+                    </a>
+                  )}
                 </div>
-                {offlineCard.emergency_contact_number && (
-                  <a href={`tel:${offlineCard.emergency_contact_number}`} className="btn btn-success btn-sm">
-                    <PhoneCall size={15} /> Call Now
-                  </a>
-                )}
-              </div>
+              ))}
             </div>
           </div>
         )}

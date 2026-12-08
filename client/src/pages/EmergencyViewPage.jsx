@@ -15,7 +15,11 @@ import {
   FileText,
   CheckCircle2,
   RefreshCw,
-  ExternalLink
+  ExternalLink,
+  Building2,
+  Lock,
+  Download,
+  ShieldCheck
 } from 'lucide-react';
 import {
   cacheEmergencyProfile,
@@ -38,14 +42,28 @@ import {
   speakText,
   stopSpeaking
 } from '../utils/voiceAssistant.js';
+import { openProtectedMedicalFile, formatBytes } from '../utils/fileHelper.js';
 
-export default function EmergencyViewPage({ profileId, navigate }) {
+export default function EmergencyViewPage({
+  profileId,
+  navigate,
+  hospitalToken = '',
+  hospitalSession = null,
+  onHospitalAuthSuccess
+}) {
   const [profile, setProfile] = useState(null);
   const [dataSource, setDataSource] = useState('loading'); // 'live' | 'cached' | 'embedded' | 'error'
   const [error, setError] = useState('');
 
   const [isOnline, setIsOnline] = useState(typeof navigator !== 'undefined' ? navigator.onLine : true);
   const [simulateOffline, setSimulateOffline] = useState(false);
+
+  const [scanLocation, setScanLocation] = useState({
+    latitude: null,
+    longitude: null,
+    accuracy: null,
+    status: 'capturing'
+  });
 
   const [sosState, setSosState] = useState('idle'); // 'idle' | 'sending' | 'sent' | 'error'
   const [lastAlert, setLastAlert] = useState(null);
@@ -55,10 +73,19 @@ export default function EmergencyViewPage({ profileId, navigate }) {
   const [listening, setListening] = useState(false);
   const [voiceFeedback, setVoiceFeedback] = useState('');
 
+  // Hospital Unlock state
+  const [unlockHospitalId, setUnlockHospitalId] = useState(hospitalSession?.hospital_id || '');
+  const [unlockPassword, setUnlockPassword] = useState('');
+  const [unlockLoading, setUnlockLoading] = useState(false);
+  const [unlockError, setUnlockError] = useState('');
+  const [hospitalUnlocked, setHospitalUnlocked] = useState(null);
+
   const autoTriggeredForIdRef = useRef(null);
   const recognitionRef = useRef(null);
 
   const effectiveOffline = !isOnline || simulateOffline;
+  const activeHospitalToken = hospitalUnlocked?.hospital_token || hospitalToken;
+  const topTwoContacts = (profile?.emergency_contacts || []).slice(0, 2);
 
   // Listen to browser online/offline transitions and sync queued offline SOS alerts
   useEffect(() => {
@@ -153,7 +180,18 @@ export default function EmergencyViewPage({ profileId, navigate }) {
     };
   }, [profileId]);
 
-  // AUTO-SOS ON QR SCAN: Dispatch online SMS & location in background (never blocks viewing medical info)
+  // Capture live GPS on every emergency page load regardless of auto-SOS setting
+  useEffect(() => {
+    let active = true;
+    captureCurrentPosition(4500).then((pos) => {
+      if (active) setScanLocation(pos);
+    });
+    return () => {
+      active = false;
+    };
+  }, [profileId]);
+
+  // AUTO-SOS ON QR SCAN: Dispatch online SMS & location in background (never blocks viewing emergency info)
   useEffect(() => {
     if (!profile || profile.auto_sos_on_scan === false) return;
     if (autoTriggeredForIdRef.current === profile.id) return;
@@ -165,17 +203,27 @@ export default function EmergencyViewPage({ profileId, navigate }) {
   async function runSosDispatch(triggeredBy = 'manual_button', autoLaunchNativeSms = true) {
     if (!profile) return;
     setSosState('sending');
+    const scannerRole = hospitalSession ? 'hospital' : 'bystander';
     try {
       const result = await triggerSosAlert({
         profile,
         forceOffline: effectiveOffline,
         triggeredBy,
+        scannerRole,
         autoLaunchNativeSms
       });
       setLastAlert(result);
+      if (result.latitude !== null && result.longitude !== null) {
+        setScanLocation({
+          latitude: result.latitude,
+          longitude: result.longitude,
+          accuracy: result.accuracy,
+          status: result.location_status || 'ok'
+        });
+      }
       setSosState('sent');
 
-      // If GPS prompt took longer than 1.5s (e.g. user tapping "Allow"), keep listening up to 15s and auto-send live location once locked
+      // If GPS prompt took longer than 4.5s (e.g. user tapping "Allow"), keep listening up to 15s and auto-send live location once locked
       if (
         result.latitude === null &&
         result.location_status !== 'insecure_http' &&
@@ -184,10 +232,12 @@ export default function EmergencyViewPage({ profileId, navigate }) {
       ) {
         const delayedPos = await captureCurrentPosition(15000);
         if (delayedPos.latitude !== null && delayedPos.longitude !== null) {
+          setScanLocation(delayedPos);
           const updatedResult = await triggerSosAlert({
             profile,
             forceOffline: effectiveOffline,
             triggeredBy: `${triggeredBy}_gps_locked`,
+            scannerRole,
             autoLaunchNativeSms: false,
             prefetchedPosition: delayedPos
           });
@@ -199,9 +249,49 @@ export default function EmergencyViewPage({ profileId, navigate }) {
     }
   }
 
-  function handleSpeakFull() {
+  async function handleHospitalUnlock(e, useActiveSession = false) {
+    if (e) e.preventDefault();
+    setUnlockError('');
+    setUnlockLoading(true);
+    try {
+      let latestPos = scanLocation;
+      if (latestPos.latitude === null || latestPos.longitude === null) {
+        latestPos = await captureCurrentPosition(3500);
+        setScanLocation(latestPos);
+      }
+      const headers = { 'Content-Type': 'application/json' };
+      if (useActiveSession && hospitalToken) {
+        headers.Authorization = `Bearer ${hospitalToken}`;
+      }
+      const resp = await fetch(`/api/hospital/patient/${profileId}/unlock`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          ...(useActiveSession && hospitalToken
+            ? {}
+            : { hospital_id: unlockHospitalId.trim().toUpperCase(), password: unlockPassword }),
+          latitude: latestPos.latitude,
+          longitude: latestPos.longitude,
+          accuracy: latestPos.accuracy,
+          access_method: 'sos_unlock'
+        })
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.error || 'Hospital unlock failed');
+      setHospitalUnlocked(data);
+      if (data.hospital_token && data.hospital && onHospitalAuthSuccess) {
+        onHospitalAuthSuccess(data.hospital_token, data.hospital);
+      }
+    } catch (err) {
+      setUnlockError(err.message);
+    } finally {
+      setUnlockLoading(false);
+    }
+  }
+
+  function handleSpeakPublic() {
     if (!profile) return;
-    const script = buildMedicalSpeechScript(profile, 'full');
+    const script = buildMedicalSpeechScript(profile, 'public', { includeSensitive: false });
     speakText(script, {
       onStart: () => setSpeaking(true),
       onEnd: () => setSpeaking(false),
@@ -212,9 +302,9 @@ export default function EmergencyViewPage({ profileId, navigate }) {
     });
   }
 
-  function handleSpeakAllergies() {
-    if (!profile) return;
-    const script = buildMedicalSpeechScript(profile, 'allergies');
+  function handleSpeakHospitalFull() {
+    if (!hospitalUnlocked?.patient) return;
+    const script = buildMedicalSpeechScript(hospitalUnlocked.patient, 'full', { includeSensitive: true });
     speakText(script, {
       onStart: () => setSpeaking(true),
       onEnd: () => setSpeaking(false),
@@ -239,15 +329,27 @@ export default function EmergencyViewPage({ profileId, navigate }) {
 
     setVoiceFeedback('');
     const rec = createVoiceCommandListener({
-      contacts: profile?.emergency_contacts || [],
+      contacts: topTwoContacts,
       onStateChange: (state) => setListening(state === 'listening'),
       onTranscript: (text) => setVoiceFeedback(`Heard: "${text}"`),
       onError: (errMsg) => setVoiceFeedback(errMsg),
       onCommand: (cmd) => {
         if (cmd.action === 'read_details') {
-          handleSpeakFull();
+          if (hospitalUnlocked?.patient) {
+            handleSpeakHospitalFull();
+          } else {
+            handleSpeakPublic();
+          }
         } else if (cmd.action === 'read_allergies') {
-          handleSpeakAllergies();
+          if (hospitalUnlocked?.patient) {
+            const script = buildMedicalSpeechScript(hospitalUnlocked.patient, 'allergies', { includeSensitive: true });
+            speakText(script, {
+              onStart: () => setSpeaking(true),
+              onEnd: () => setSpeaking(false)
+            });
+          } else {
+            setVoiceFeedback('Allergies & full medical details require Hospital ID unlock below.');
+          }
         } else if (cmd.action === 'stop') {
           handleStopSpeech();
         } else if (cmd.action === 'send_sos') {
@@ -258,7 +360,7 @@ export default function EmergencyViewPage({ profileId, navigate }) {
           window.location.href = `tel:${cmd.contact.phone_number}`;
         } else {
           setVoiceFeedback(
-            `Heard "${cmd.raw}". Try: "Read medical details", "Repeat allergies", "Send SOS", or "Call [Name]".`
+            `Heard "${cmd.raw}". Try: "Read medical details", "Send SOS", or "Call [Name]".`
           );
         }
       }
@@ -303,9 +405,13 @@ export default function EmergencyViewPage({ profileId, navigate }) {
   }
 
   const cachedLoc = getLastKnownLocation();
-  const fallbackLat = lastAlert?.latitude ?? cachedLoc?.latitude ?? null;
-  const fallbackLng = lastAlert?.longitude ?? cachedLoc?.longitude ?? null;
-  const fallbackAcc = lastAlert?.accuracy ?? cachedLoc?.accuracy ?? null;
+  const fallbackLat = lastAlert?.latitude ?? scanLocation.latitude ?? cachedLoc?.latitude ?? null;
+  const fallbackLng = lastAlert?.longitude ?? scanLocation.longitude ?? cachedLoc?.longitude ?? null;
+  const fallbackAcc = lastAlert?.accuracy ?? scanLocation.accuracy ?? cachedLoc?.accuracy ?? null;
+  const currentMapUrl =
+    fallbackLat !== null && fallbackLng !== null
+      ? `https://maps.google.com/?q=${fallbackLat},${fallbackLng}`
+      : null;
 
   const fallbackSmsBody =
     lastAlert?.message_body ||
@@ -315,9 +421,10 @@ export default function EmergencyViewPage({ profileId, navigate }) {
       longitude: fallbackLng,
       accuracy: fallbackAcc,
       mode: effectiveOffline ? 'offline_sms_fallback' : 'online_api',
+      scannerRole: hospitalSession ? 'hospital' : 'bystander',
       timestamp: new Date().toISOString()
     });
-  const fallbackSmsUri = lastAlert?.sms_uri || buildSmsUri(profile.emergency_contacts, fallbackSmsBody);
+  const fallbackSmsUri = lastAlert?.sms_uri || buildSmsUri(topTwoContacts, fallbackSmsBody);
 
   return (
     <div className="sos-page">
@@ -427,19 +534,19 @@ export default function EmergencyViewPage({ profileId, navigate }) {
             )}
           </div>
 
-          {lastAlert && (
+          {lastAlert ? (
             <div style={{ marginTop: '0.75rem', fontSize: '0.9rem', color: '#e2e8f0', display: 'grid', gap: '0.45rem' }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
                 <MapPin size={16} color="#fca5a5" />
-                {lastAlert.latitude !== null && lastAlert.longitude !== null ? (
+                {fallbackLat !== null && fallbackLng !== null ? (
                   <>
                     <span>
-                      GPS: <strong>{lastAlert.latitude.toFixed(5)}, {lastAlert.longitude.toFixed(5)}</strong>
-                      {lastAlert.accuracy ? ` (±${Math.round(lastAlert.accuracy)}m)` : ''}
+                      Scan GPS: <strong>{fallbackLat.toFixed(5)}, {fallbackLng.toFixed(5)}</strong>
+                      {fallbackAcc ? ` (±${Math.round(fallbackAcc)}m)` : ''}
                     </span>
-                    {lastAlert.maps_url && (
+                    {currentMapUrl && (
                       <a
-                        href={lastAlert.maps_url}
+                        href={currentMapUrl}
                         target="_blank"
                         rel="noreferrer"
                         style={{ color: '#93c5fd', textDecoration: 'underline', display: 'inline-flex', alignItems: 'center', gap: '0.2rem' }}
@@ -451,8 +558,8 @@ export default function EmergencyViewPage({ profileId, navigate }) {
                 ) : (
                   <span style={{ color: '#fde68a' }}>
                     {lastAlert.location_status === 'insecure_http'
-                      ? 'GPS blocked by mobile browser on plain HTTP LAN URL — works automatically once deployed on HTTPS (or tested via localhost / HTTPS tunnel).'
-                      : `GPS unavailable (${lastAlert.location_status || 'permission denied / weak signal'}) — Alert still dispatched without coordinates.`}
+                      ? 'GPS blocked by mobile browser on plain HTTP LAN URL — works automatically once deployed on HTTPS.'
+                      : `GPS unavailable (${lastAlert.location_status || scanLocation.status || 'location_unavailable'}) — Alert dispatched without coordinates.`}
                   </span>
                 )}
               </div>
@@ -492,6 +599,32 @@ export default function EmergencyViewPage({ profileId, navigate }) {
                 </pre>
               </details>
             </div>
+          ) : (
+            <div style={{ marginTop: '0.75rem', fontSize: '0.9rem', color: '#e2e8f0', display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+              <MapPin size={16} color="#fca5a5" />
+              {fallbackLat !== null && fallbackLng !== null ? (
+                <>
+                  <span>
+                    Scan GPS: <strong>{fallbackLat.toFixed(5)}, {fallbackLng.toFixed(5)}</strong>
+                    {fallbackAcc ? ` (±${Math.round(fallbackAcc)}m)` : ''}
+                  </span>
+                  {currentMapUrl && (
+                    <a
+                      href={currentMapUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      style={{ color: '#93c5fd', textDecoration: 'underline', display: 'inline-flex', alignItems: 'center', gap: '0.2rem' }}
+                    >
+                      Open Maps <ExternalLink size={13} />
+                    </a>
+                  )}
+                </>
+              ) : (
+                <span style={{ color: '#fde68a' }}>
+                  Scan Location: {scanLocation.status === 'capturing' ? 'Capturing GPS...' : `location_unavailable (${scanLocation.status})`}
+                </span>
+              )}
+            </div>
           )}
 
           {/* Action buttons >= 48x48px */}
@@ -519,14 +652,14 @@ export default function EmergencyViewPage({ profileId, navigate }) {
           </div>
         </section>
 
-        {/* INTEGRATED VOICE ASSISTANT (SPEC 3.5) */}
+        {/* INTEGRATED VOICE ASSISTANT (MINIMAL PUBLIC VIEW) */}
         <section className="sos-card">
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.7rem', flexWrap: 'wrap', gap: '0.5rem' }}>
             <strong style={{ fontSize: '0.95rem', color: '#93c5fd' }}>
               VOICE ASSISTANT (HANDS-FREE &amp; TTS)
             </strong>
             <span style={{ fontSize: '0.78rem', color: '#94a3b8' }}>
-              Say: &quot;Read medical details&quot;, &quot;Repeat allergies&quot;, &quot;Send SOS&quot;, &quot;Call [Name]&quot;
+              Say: &quot;Read details&quot;, &quot;Send SOS&quot;, &quot;Call [Name]&quot;
             </span>
           </div>
 
@@ -535,20 +668,10 @@ export default function EmergencyViewPage({ profileId, navigate }) {
               type="button"
               className="btn btn-primary"
               style={{ background: '#1d4ed8', minHeight: '52px' }}
-              onClick={handleSpeakFull}
+              onClick={handleSpeakPublic}
               disabled={!isTtsSupported()}
             >
-              <Volume2 size={18} /> Read Details
-            </button>
-
-            <button
-              type="button"
-              className="btn btn-outline"
-              style={{ background: '#1e293b', color: '#fde68a', borderColor: '#d97706', minHeight: '52px' }}
-              onClick={handleSpeakAllergies}
-              disabled={!isTtsSupported()}
-            >
-              <AlertTriangle size={18} /> Allergies
+              <Volume2 size={18} /> Read Emergency ID
             </button>
 
             <button
@@ -585,60 +708,24 @@ export default function EmergencyViewPage({ profileId, navigate }) {
           )}
         </section>
 
-        {/* IMMEDIATE LIFE-SAVING DATA (CRITICAL SEPARATION) */}
-        <section className="sos-card sos-card-critical">
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', color: '#fca5a5', fontWeight: 800, marginBottom: '0.75rem' }}>
-            <AlertTriangle size={20} /> CRITICAL ALLERGIES &amp; CHRONIC CONDITIONS
-          </div>
-
-          <div style={{ marginBottom: '0.9rem' }}>
-            <div style={{ fontSize: '0.78rem', textTransform: 'uppercase', color: '#fca5a5', fontWeight: 700, marginBottom: '0.4rem' }}>
-              Known Allergies
-            </div>
-            {profile.allergies?.length > 0 ? (
-              <div className="chip-list">
-                {profile.allergies.map((a, i) => (
-                  <span key={i} className="chip chip-danger" style={{ fontSize: '0.95rem', padding: '0.45rem 0.85rem' }}>
-                    {a}
-                  </span>
-                ))}
-              </div>
-            ) : (
-              <span style={{ color: '#94a3b8' }}>No allergies recorded</span>
-            )}
-          </div>
-
-          <div>
-            <div style={{ fontSize: '0.78rem', textTransform: 'uppercase', color: '#fde68a', fontWeight: 700, marginBottom: '0.4rem' }}>
-              Chronic Conditions
-            </div>
-            {profile.chronic_conditions?.length > 0 ? (
-              <div className="chip-list">
-                {profile.chronic_conditions.map((c, i) => (
-                  <span key={i} className="chip chip-warn" style={{ fontSize: '0.95rem', padding: '0.45rem 0.85rem' }}>
-                    {c}
-                  </span>
-                ))}
-              </div>
-            ) : (
-              <span style={{ color: '#94a3b8' }}>No chronic conditions recorded</span>
-            )}
-          </div>
-        </section>
-
-        {/* EMERGENCY CONTACTS — LARGE TAP-TO-CALL & SMS */}
+        {/* TOP 2 PRIORITY EMERGENCY CONTACTS — LARGE TAP-TO-CALL & SMS */}
         <section className="sos-card">
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', color: '#86efac', fontWeight: 800, marginBottom: '0.8rem' }}>
-            <PhoneCall size={20} /> EMERGENCY CONTACTS (TAP TO CALL OR SMS)
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.5rem', marginBottom: '0.8rem' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', color: '#86efac', fontWeight: 800 }}>
+              <PhoneCall size={20} /> PRIORITY EMERGENCY CONTACTS (TOP 2)
+            </div>
+            <span style={{ fontSize: '0.78rem', color: '#94a3b8' }}>Privacy-protected bystander view</span>
           </div>
 
-          {profile.emergency_contacts?.length > 0 ? (
-            profile.emergency_contacts.map((contact) => {
+          {topTwoContacts.length > 0 ? (
+            topTwoContacts.map((contact, idx) => {
               const singleSmsUri = buildSmsUri([contact], fallbackSmsBody);
               return (
                 <div key={contact.contact_id} className="contact-call-row">
                   <div>
-                    <div style={{ fontWeight: 800, fontSize: '1.08rem' }}>{contact.name}</div>
+                    <div style={{ fontWeight: 800, fontSize: '1.08rem' }}>
+                      #{idx + 1} {contact.name}
+                    </div>
                     <div style={{ color: '#94a3b8', fontSize: '0.88rem' }}>
                       {contact.relationship} &bull; {contact.phone_number}
                     </div>
@@ -669,35 +756,270 @@ export default function EmergencyViewPage({ profileId, navigate }) {
           )}
         </section>
 
-        {/* SECONDARY MEDICAL DETAILS (MEDICATIONS & INSTRUCTIONS) */}
-        <section className="sos-card">
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', color: '#93c5fd', fontWeight: 800, marginBottom: '0.75rem' }}>
-            <Pill size={19} /> CURRENT MEDICATIONS &amp; EMERGENCY INSTRUCTIONS
+        {/* HOSPITAL / AUTHORIZED MEDICAL ACCESS SECTION */}
+        <section
+          className="sos-card"
+          style={{
+            background: '#0f172a',
+            border: '2px solid #2563eb'
+          }}
+        >
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem', marginBottom: '0.75rem' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', color: '#93c5fd', fontWeight: 800 }}>
+              <Building2 size={20} /> HOSPITAL / AUTHORIZED MEDICAL ACCESS
+            </div>
+            <span className="chip" style={{ background: 'rgba(37, 99, 235, 0.25)', color: '#bfdbfe', fontSize: '0.75rem' }}>
+              ENCRYPTED RECORDS
+            </span>
           </div>
 
-          <div style={{ marginBottom: '0.85rem' }}>
-            <div style={{ fontSize: '0.78rem', textTransform: 'uppercase', color: '#94a3b8', fontWeight: 700, marginBottom: '0.4rem' }}>
-              Medications &amp; Dosage
-            </div>
-            {profile.medications?.length > 0 ? (
-              <ul style={{ margin: 0, paddingLeft: '1.2rem', color: '#f8fafc', lineHeight: 1.6 }}>
-                {profile.medications.map((m, idx) => (
-                  <li key={idx}>{m}</li>
-                ))}
-              </ul>
-            ) : (
-              <span style={{ color: '#94a3b8' }}>No medications listed</span>
-            )}
-          </div>
+          {!hospitalUnlocked ? (
+            <>
+              <p style={{ margin: '0 0 0.9rem', color: '#cbd5e1', fontSize: '0.9rem', lineHeight: 1.5 }}>
+                To protect patient privacy, allergies, chronic conditions, medications, medical instructions, and
+                uploaded medical files are locked. Verified hospital staff can unlock them below (access + GPS
+                coordinates are recorded in the patient&apos;s audit log).
+              </p>
 
-          <div>
-            <div style={{ fontSize: '0.78rem', textTransform: 'uppercase', color: '#94a3b8', fontWeight: 700, marginBottom: '0.35rem', display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
-              <FileText size={14} /> Emergency Instructions
+              {unlockError && (
+                <div className="alert-box alert-error" style={{ marginBottom: '0.85rem' }}>
+                  <span>{unlockError}</span>
+                </div>
+              )}
+
+              {hospitalToken && hospitalSession ? (
+                <div style={{ display: 'grid', gap: '0.75rem' }}>
+                  <div style={{ background: '#1e293b', padding: '0.75rem 0.9rem', borderRadius: '10px', fontSize: '0.9rem' }}>
+                    Active Hospital Session: <strong>{hospitalSession.hospital_name}</strong> (
+                    <code>{hospitalSession.hospital_id}</code>)
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    style={{ background: '#2563eb', minHeight: '52px' }}
+                    onClick={() => handleHospitalUnlock(null, true)}
+                    disabled={unlockLoading || effectiveOffline}
+                  >
+                    <ShieldCheck size={18} />
+                    {unlockLoading
+                      ? 'Decrypting Medical Records...'
+                      : `Unlock Full Record as ${hospitalSession.hospital_id}`}
+                  </button>
+                </div>
+              ) : (
+                <form onSubmit={(e) => handleHospitalUnlock(e, false)} style={{ display: 'grid', gap: '0.75rem' }}>
+                  <div className="form-grid">
+                    <div className="field">
+                      <label style={{ color: '#93c5fd' }}>Hospital ID</label>
+                      <input
+                        className="input"
+                        required
+                        placeholder="e.g. HOSP-1001"
+                        value={unlockHospitalId}
+                        onChange={(e) => setUnlockHospitalId(e.target.value)}
+                      />
+                    </div>
+                    <div className="field">
+                      <label style={{ color: '#93c5fd' }}>Hospital Password / PIN</label>
+                      <input
+                        className="input"
+                        type="password"
+                        required
+                        placeholder="Enter hospital PIN"
+                        value={unlockPassword}
+                        onChange={(e) => setUnlockPassword(e.target.value)}
+                      />
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', gap: '0.6rem', flexWrap: 'wrap' }}>
+                    <button
+                      type="submit"
+                      className="btn btn-primary"
+                      style={{ background: '#2563eb', flex: 1, minHeight: '52px' }}
+                      disabled={unlockLoading || effectiveOffline}
+                    >
+                      <Lock size={17} />
+                      {unlockLoading ? 'Verifying Hospital ID...' : 'Unlock Encrypted Medical Records'}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-outline"
+                      style={{ background: '#1e293b', color: '#fff', borderColor: '#475569' }}
+                      onClick={() => navigate('/hospital/login')}
+                    >
+                      Hospital Portal Login
+                    </button>
+                  </div>
+                </form>
+              )}
+            </>
+          ) : (
+            <div style={{ display: 'grid', gap: '1rem' }}>
+              <div
+                style={{
+                  background: '#052e16',
+                  border: '1px solid #22c55e',
+                  borderRadius: '12px',
+                  padding: '0.8rem',
+                  fontSize: '0.88rem',
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  flexWrap: 'wrap',
+                  gap: '0.5rem'
+                }}
+              >
+                <div>
+                  <strong>Unlocked for {hospitalUnlocked.hospital?.hospital_name}</strong> (
+                  <code>{hospitalUnlocked.hospital?.hospital_id}</code>)
+                  <div style={{ color: '#bbf7d0', marginTop: '0.2rem' }}>
+                    Audit GPS:{' '}
+                    {hospitalUnlocked.access_log?.latitude !== null &&
+                    hospitalUnlocked.access_log?.longitude !== null
+                      ? `${hospitalUnlocked.access_log.latitude.toFixed(5)}, ${hospitalUnlocked.access_log.longitude.toFixed(5)}`
+                      : 'location_unavailable'}
+                  </div>
+                </div>
+                {isTtsSupported() && (
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    style={{ background: '#1d4ed8' }}
+                    onClick={handleSpeakHospitalFull}
+                  >
+                    <Volume2 size={15} /> Read Full Medical Record
+                  </button>
+                )}
+              </div>
+
+              {/* Allergies & Chronic Conditions */}
+              <div className="sos-card-critical" style={{ padding: '1rem', borderRadius: '12px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', color: '#fca5a5', fontWeight: 800, marginBottom: '0.65rem' }}>
+                  <AlertTriangle size={18} /> ALLERGIES &amp; CHRONIC CONDITIONS
+                </div>
+                <div style={{ marginBottom: '0.75rem' }}>
+                  <div style={{ fontSize: '0.76rem', color: '#fca5a5', fontWeight: 700, marginBottom: '0.35rem' }}>
+                    KNOWN ALLERGIES
+                  </div>
+                  {hospitalUnlocked.patient.allergies?.length > 0 ? (
+                    <div className="chip-list">
+                      {hospitalUnlocked.patient.allergies.map((a, i) => (
+                        <span key={i} className="chip chip-danger">{a}</span>
+                      ))}
+                    </div>
+                  ) : (
+                    <span style={{ color: '#94a3b8' }}>No allergies recorded</span>
+                  )}
+                </div>
+                <div>
+                  <div style={{ fontSize: '0.76rem', color: '#fde68a', fontWeight: 700, marginBottom: '0.35rem' }}>
+                    CHRONIC CONDITIONS
+                  </div>
+                  {hospitalUnlocked.patient.chronic_conditions?.length > 0 ? (
+                    <div className="chip-list">
+                      {hospitalUnlocked.patient.chronic_conditions.map((c, i) => (
+                        <span key={i} className="chip chip-warn">{c}</span>
+                      ))}
+                    </div>
+                  ) : (
+                    <span style={{ color: '#94a3b8' }}>No chronic conditions recorded</span>
+                  )}
+                </div>
+              </div>
+
+              {/* Medications & Notes */}
+              <div style={{ background: '#1e293b', padding: '1rem', borderRadius: '12px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', color: '#93c5fd', fontWeight: 800, marginBottom: '0.5rem' }}>
+                  <Pill size={18} /> MEDICATIONS &amp; EMERGENCY INSTRUCTIONS
+                </div>
+                {hospitalUnlocked.patient.medications?.length > 0 ? (
+                  <ul style={{ margin: '0 0 0.6rem', paddingLeft: '1.2rem', color: '#f8fafc', lineHeight: 1.55 }}>
+                    {hospitalUnlocked.patient.medications.map((m, idx) => (
+                      <li key={idx}>{m}</li>
+                    ))}
+                  </ul>
+                ) : (
+                  <p style={{ margin: '0 0 0.6rem', color: '#94a3b8' }}>No medications listed</p>
+                )}
+                <div style={{ fontSize: '0.88rem', color: '#e2e8f0' }}>
+                  <strong>Instructions:</strong>{' '}
+                  {hospitalUnlocked.patient.medical_notes || 'No additional emergency instructions provided.'}
+                </div>
+              </div>
+
+              {/* Encrypted Medical Files */}
+              <div style={{ background: '#1e293b', padding: '1rem', borderRadius: '12px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', color: '#93c5fd', fontWeight: 800, marginBottom: '0.5rem' }}>
+                  <FileText size={18} /> ENCRYPTED MEDICAL FILES ({hospitalUnlocked.medical_files?.length || 0})
+                </div>
+                {hospitalUnlocked.medical_files?.length > 0 ? (
+                  <div style={{ display: 'grid', gap: '0.5rem' }}>
+                    {hospitalUnlocked.medical_files.map((f) => (
+                      <div
+                        key={f.file_id}
+                        style={{
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          alignItems: 'center',
+                          flexWrap: 'wrap',
+                          gap: '0.5rem',
+                          background: '#0f172a',
+                          padding: '0.65rem 0.8rem',
+                          borderRadius: '10px',
+                          border: '1px solid #334155'
+                        }}
+                      >
+                        <div>
+                          <div style={{ fontWeight: 700 }}>{f.file_name}</div>
+                          <div style={{ fontSize: '0.78rem', color: '#94a3b8' }}>
+                            {f.mime_type} &bull; {formatBytes(f.size_bytes)}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-sm"
+                          style={{ background: '#2563eb' }}
+                          onClick={() =>
+                            openProtectedMedicalFile(
+                              `/api/hospital/patient/${hospitalUnlocked.patient.id}/files/${f.file_id}`,
+                              activeHospitalToken,
+                              f.file_name
+                            )
+                          }
+                        >
+                          <Download size={15} /> Open File
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <span style={{ color: '#94a3b8', fontSize: '0.9rem' }}>No medical files uploaded.</span>
+                )}
+              </div>
+
+              {/* Additional Emergency Contacts beyond top 2 */}
+              {hospitalUnlocked.patient.emergency_contacts?.length > 2 && (
+                <div style={{ background: '#1e293b', padding: '1rem', borderRadius: '12px' }}>
+                  <div style={{ color: '#86efac', fontWeight: 800, marginBottom: '0.55rem' }}>
+                    ADDITIONAL EMERGENCY CONTACTS
+                  </div>
+                  {hospitalUnlocked.patient.emergency_contacts.slice(2).map((c, idx) => (
+                    <div key={c.contact_id} className="contact-call-row" style={{ background: '#0f172a' }}>
+                      <div>
+                        <strong>#{idx + 3} {c.name}</strong>
+                        <div style={{ color: '#94a3b8', fontSize: '0.85rem' }}>
+                          {c.relationship} &bull; {c.phone_number}
+                        </div>
+                      </div>
+                      <a href={`tel:${c.phone_number}`} className="btn btn-success btn-sm">
+                        <PhoneCall size={15} /> Call
+                      </a>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
-            <p style={{ margin: 0, color: '#e2e8f0', lineHeight: 1.55 }}>
-              {profile.medical_notes || 'No additional emergency instructions provided.'}
-            </p>
-          </div>
+          )}
         </section>
       </main>
     </div>

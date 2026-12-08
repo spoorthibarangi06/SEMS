@@ -8,7 +8,8 @@ import {
   ArrowRight,
   ScanLine,
   FileHeart,
-  Smartphone
+  Smartphone,
+  Building2
 } from 'lucide-react';
 
 export default function LandingPage({ navigate, demoProfileId, currentUser }) {
@@ -47,6 +48,13 @@ export default function LandingPage({ navigate, demoProfileId, currentUser }) {
               <button className="btn btn-outline" onClick={() => navigate('/scan')}>
                 <ScanLine size={18} /> Scan QR Code
               </button>
+              <button
+                className="btn btn-outline"
+                style={{ borderColor: '#93c5fd', color: '#1d4ed8' }}
+                onClick={() => navigate('/hospital/login')}
+              >
+                <Building2 size={18} /> Hospital Portal
+              </button>
             </div>
           </div>
 
@@ -69,21 +77,21 @@ export default function LandingPage({ navigate, demoProfileId, currentUser }) {
             </div>
             <div style={{ display: 'grid', gap: '0.75rem' }}>
               <div style={{ background: 'rgba(255,255,255,0.06)', padding: '0.85rem', borderRadius: '12px' }}>
-                <div style={{ fontSize: '0.75rem', color: '#94a3b8' }}>STEP 1 — SCAN QR CODE</div>
+                <div style={{ fontSize: '0.75rem', color: '#94a3b8' }}>STEP 1 — MINIMAL PUBLIC QR SCAN</div>
                 <div style={{ fontWeight: 700, marginTop: '0.2rem' }}>
-                  Opens /sos/&lt;uuid&gt; with zero app install required
+                  Shows only Name, Age, Blood Group &amp; Top 2 Contacts (anti-blackmail privacy)
                 </div>
               </div>
               <div style={{ background: 'rgba(220,38,38,0.2)', padding: '0.85rem', borderRadius: '12px', border: '1px solid rgba(248,113,113,0.4)' }}>
-                <div style={{ fontSize: '0.75rem', color: '#fca5a5' }}>STEP 2 — AUTO-SOS + SMS ON SCAN</div>
+                <div style={{ fontSize: '0.75rem', color: '#fca5a5' }}>STEP 2 — MANDATORY GPS &amp; AUTO-SOS</div>
                 <div style={{ fontWeight: 700, marginTop: '0.2rem' }}>
-                  Captures GPS &amp; sends SMS online OR via offline cellular sms: fallback
+                  Every scan captures live GPS &amp; alerts contacts online or via cellular sms: fallback
                 </div>
               </div>
-              <div style={{ background: 'rgba(255,255,255,0.06)', padding: '0.85rem', borderRadius: '12px' }}>
-                <div style={{ fontSize: '0.75rem', color: '#94a3b8' }}>STEP 3 — VOICE + DIRECT CALL</div>
+              <div style={{ background: 'rgba(37,99,235,0.22)', padding: '0.85rem', borderRadius: '12px', border: '1px solid rgba(96,165,250,0.4)' }}>
+                <div style={{ fontSize: '0.75rem', color: '#93c5fd' }}>STEP 3 — HOSPITAL ID UNLOCK</div>
                 <div style={{ fontWeight: 700, marginTop: '0.2rem' }}>
-                  Speak &quot;Read medical details&quot; or tap to dial emergency contacts
+                  Verified hospitals unlock allergies, medications &amp; encrypted medical files (with audit log)
                 </div>
               </div>
             </div>
@@ -129,16 +137,22 @@ export default function LandingPage({ navigate, demoProfileId, currentUser }) {
       <section className="card" style={{ marginTop: '1.5rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '1rem' }}>
         <div>
           <div style={{ fontWeight: 800, display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-            <Smartphone size={18} color="#dc2626" /> Demo Patient Credentials
+            <Smartphone size={18} color="#dc2626" /> Demo Patient &amp; Demo Hospital Credentials
           </div>
           <div style={{ fontSize: '0.9rem', color: 'var(--text-muted)', marginTop: '0.25rem' }}>
-            Email: <code>demo@sems.health</code> &bull; Password: <code>Emergency123!</code> &bull; Mobile OTP:{' '}
+            Patient: <code>demo@sems.health</code> / <code>Emergency123!</code> &bull; OTP:{' '}
             <code>+919876543210</code>
           </div>
+          <div style={{ fontSize: '0.9rem', color: 'var(--text-muted)', marginTop: '0.2rem' }}>
+            Hospital ER: <code>HOSP-1001</code> / <code>Hospital123!</code>
+          </div>
         </div>
-        <div style={{ display: 'flex', gap: '0.5rem' }}>
+        <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
           <button className="btn btn-outline btn-sm" onClick={() => navigate('/auth')}>
-            Sign In as Demo Patient
+            Patient Login
+          </button>
+          <button className="btn btn-outline btn-sm" style={{ color: '#1d4ed8', borderColor: '#93c5fd' }} onClick={() => navigate('/hospital/login')}>
+            Hospital Login
           </button>
           <button className="btn btn-emergency btn-sm" onClick={() => navigate(`/sos/${demoProfileId}`)}>
             <PhoneCall size={15} /> Open Demo SOS Page

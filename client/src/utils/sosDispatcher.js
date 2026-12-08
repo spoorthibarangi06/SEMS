@@ -109,7 +109,7 @@ export async function captureCurrentPosition(timeoutMs = 5000) {
   return networkPos;
 }
 
-export function buildClientSosMessage({ profile, latitude, longitude, accuracy, mode, timestamp }) {
+export function buildClientSosMessage({ profile, latitude, longitude, accuracy, mode, scannerRole, timestamp }) {
   const timeStr = new Date(timestamp || Date.now()).toLocaleString([], {
     dateStyle: 'short',
     timeStyle: 'short'
@@ -120,15 +120,14 @@ export function buildClientSosMessage({ profile, latitude, longitude, accuracy, 
     ? `GPS: ${latitude.toFixed(6)}, ${longitude.toFixed(6)}${accuracy ? ` (±${Math.round(accuracy)}m)` : ''}\nMap: ${mapUrl}`
     : 'GPS: Location permission denied or signal unavailable';
 
-  const allergies = profile.allergies?.length
-    ? `Allergies: ${profile.allergies.slice(0, 3).join(', ')}`
-    : 'Allergies: None listed';
+  const agePart = profile.age ? ` | Age: ${profile.age}` : '';
+  const roleLabel = scannerRole === 'hospital' ? 'Hospital Scan' : 'Bystander Scan';
 
   return [
     `[SEMS EMERGENCY SOS] ${profile.full_name} needs urgent medical help!`,
-    `Blood: ${profile.blood_group || 'Unknown'} | ${allergies}`,
+    `Blood: ${profile.blood_group || 'Unknown'}${agePart}`,
     coordsLine,
-    `Mode: ${mode === 'offline_sms_fallback' ? 'Offline Cellular SMS' : 'QR Scan SOS'} @ ${timeStr}`
+    `Mode: ${mode === 'offline_sms_fallback' ? 'Offline Cellular SMS' : 'QR Scan SOS'} (${roleLabel}) @ ${timeStr}`
   ].join('\n');
 }
 
@@ -172,6 +171,7 @@ export async function triggerSosAlert({
   profile,
   forceOffline = false,
   triggeredBy = 'scan_auto',
+  scannerRole = 'bystander',
   autoLaunchNativeSms = true,
   prefetchedPosition = null
 }) {
@@ -186,7 +186,7 @@ export async function triggerSosAlert({
     if (cached) pos = cached;
   }
 
-  const contacts = profile.emergency_contacts || [];
+  const contacts = (profile.emergency_contacts || []).slice(0, 2);
   const mapsUrl =
     pos.latitude !== null && pos.longitude !== null
       ? `https://maps.google.com/?q=${pos.latitude},${pos.longitude}`
@@ -204,6 +204,7 @@ export async function triggerSosAlert({
           accuracy: pos.accuracy,
           mode: pos.latitude !== null ? 'online_api' : 'location_unavailable',
           triggered_by: triggeredBy,
+          scanner_role: scannerRole,
           triggered_at: timestamp
         })
       });
@@ -241,6 +242,7 @@ export async function triggerSosAlert({
     longitude: pos.longitude,
     accuracy: pos.accuracy,
     mode,
+    scannerRole,
     timestamp
   });
 

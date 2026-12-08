@@ -26,8 +26,20 @@ function openDb() {
 
 export async function cacheEmergencyProfile(profile) {
   if (!profile?.id) return;
+  // Store ONLY minimal non-sensitive fields in bystander offline cache
+  const minimalProfile = {
+    id: profile.id,
+    full_name: profile.full_name,
+    age: profile.age,
+    gender: profile.gender,
+    photo_url: profile.photo_url || '',
+    blood_group: profile.blood_group,
+    auto_sos_on_scan: profile.auto_sos_on_scan,
+    updated_at: profile.updated_at,
+    emergency_contacts: (profile.emergency_contacts || []).slice(0, 2)
+  };
   try {
-    localStorage.setItem(`emrs_profile_${profile.id}`, JSON.stringify(profile));
+    localStorage.setItem(`emrs_profile_${minimalProfile.id}`, JSON.stringify(minimalProfile));
   } catch {
     // ignore storage quota errors
   }
@@ -35,7 +47,7 @@ export async function cacheEmergencyProfile(profile) {
     const db = await openDb();
     await new Promise((resolve, reject) => {
       const tx = db.transaction(PROFILE_STORE, 'readwrite');
-      tx.objectStore(PROFILE_STORE).put({ ...profile, cached_at: new Date().toISOString() });
+      tx.objectStore(PROFILE_STORE).put({ ...minimalProfile, cached_at: new Date().toISOString() });
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });
@@ -88,13 +100,9 @@ export function decodeHashProfile(hashString) {
       gender: compact.g || '',
       photo_url: '',
       blood_group: compact.b || '',
-      allergies: Array.isArray(compact.al) ? compact.al : [],
-      chronic_conditions: Array.isArray(compact.cc) ? compact.cc : [],
-      medications: Array.isArray(compact.m) ? compact.m : [],
-      medical_notes: compact.mn || '',
       auto_sos_on_scan: compact.as !== 0,
       emergency_contacts: Array.isArray(compact.ec)
-        ? compact.ec.map((c, idx) => ({
+        ? compact.ec.slice(0, 2).map((c, idx) => ({
             contact_id: c.i || `offline-${idx}`,
             name: c.n,
             relationship: c.r || 'Emergency Contact',

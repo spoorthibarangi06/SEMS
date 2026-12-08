@@ -1,78 +1,75 @@
 import QRCode from 'qrcode';
 
 /**
- * Structured plain text containing all 9 required emergency medical fields.
- * Intentionally excludes http(s) URLs so default iPhone and Android camera apps
- * display the readable medical text immediately offline instead of trying to open a webpage.
+ * Privacy-preserving structured plain text containing ONLY minimal non-sensitive emergency info:
+ * Name, Age, Blood Group, and Top 2 Emergency Contacts.
+ * Strictly omits allergies, conditions, medications, medical notes, and files.
  */
 export function buildOfflineStructuredText(profile) {
-  const primaryContact = (profile.emergency_contacts || [])[0];
-  const contactName = primaryContact
-    ? `${primaryContact.name}${primaryContact.relationship ? ` (${primaryContact.relationship})` : ''}`
-    : 'Not set';
-  const contactPhone = primaryContact?.phone_number || 'Not set';
+  const topContacts = (profile.emergency_contacts || []).slice(0, 2);
+  const c1 = topContacts[0];
+  const c2 = topContacts[1];
 
-  const allergies = profile.allergies?.length ? profile.allergies.join(', ') : 'None listed';
-  const conditions = profile.chronic_conditions?.length
-    ? profile.chronic_conditions.join(', ')
-    : 'None listed';
-  const medications = profile.medications?.length ? profile.medications.join(', ') : 'None listed';
-  const instructions = (profile.medical_notes || '').trim() || 'None listed';
+  const c1Name = c1 ? `${c1.name}${c1.relationship ? ` (${c1.relationship})` : ''}` : 'Not set';
+  const c1Phone = c1?.phone_number || 'Not set';
 
-  return [
-    'SEMS EMERGENCY MEDICAL ID',
+  const lines = [
+    'SEMS EMERGENCY ID',
     `Patient Name: ${profile.full_name || 'Unknown'}`,
     `Age: ${profile.age ? profile.age : 'Not specified'}`,
     `Blood Group: ${profile.blood_group || 'Unknown'}`,
-    `Allergies: ${allergies}`,
-    `Medical Conditions: ${conditions}`,
-    `Current Medications: ${medications}`,
-    `Emergency Contact Name: ${contactName}`,
-    `Emergency Contact Number: ${contactPhone}`,
-    `Emergency Instructions: ${instructions.slice(0, 180)}`
-  ].join('\n');
+    `Emergency Contact 1: ${c1Name}`,
+    `Emergency Phone 1: ${c1Phone}`
+  ];
+
+  if (c2) {
+    lines.push(`Emergency Contact 2: ${c2.name}${c2.relationship ? ` (${c2.relationship})` : ''}`);
+    lines.push(`Emergency Phone 2: ${c2.phone_number || 'Not set'}`);
+  }
+
+  lines.push('Medical Records: Hospital ID Required');
+  return lines.join('\n');
 }
 
 /**
- * Structured JSON representation containing all 9 required emergency medical fields.
+ * Privacy-preserving structured JSON containing ONLY minimal emergency fields & top 2 contacts.
  */
 export function buildOfflineStructuredJson(profile) {
-  const primaryContact = (profile.emergency_contacts || [])[0];
+  const topContacts = (profile.emergency_contacts || []).slice(0, 2);
+  const primaryContact = topContacts[0];
   return JSON.stringify({
-    type: 'SEMS_EMERGENCY_MEDICAL_ID',
+    type: 'SEMS_EMERGENCY_MINIMAL_ID',
     patient_name: profile.full_name || 'Unknown',
     age: profile.age || null,
     blood_group: profile.blood_group || 'Unknown',
-    allergies: profile.allergies || [],
-    medical_conditions: profile.chronic_conditions || [],
-    current_medications: profile.medications || [],
     emergency_contact_name: primaryContact?.name || 'Not set',
     emergency_contact_number: primaryContact?.phone_number || 'Not set',
-    emergency_instructions: (profile.medical_notes || '').trim().slice(0, 180) || 'None listed'
+    emergency_contacts: topContacts.map((c) => ({
+      name: c.name,
+      relationship: c.relationship,
+      phone_number: c.phone_number
+    }))
   });
 }
 
 /**
- * Standard vCard 3.0 offline contact + medical notes card (no URL) for native phone dialer/contacts import.
+ * Privacy-preserving vCard 3.0 offline contact card (no medical history) for native dialer import.
  */
 export function buildOfflineVcard(profile) {
-  const primaryContact = (profile.emergency_contacts || [])[0];
-  const contactStr = primaryContact
-    ? `${primaryContact.name} (${primaryContact.relationship || 'ICE'}): ${primaryContact.phone_number}`
-    : 'Not set';
+  const topContacts = (profile.emergency_contacts || []).slice(0, 2);
+  const primaryContact = topContacts[0];
+  const secondaryContact = topContacts[1];
+  const contactSummary = topContacts
+    .map((c, idx) => `#${idx + 1} ${c.name} (${c.relationship || 'ICE'}): ${c.phone_number}`)
+    .join(' | ') || 'Not set';
 
   return [
     'BEGIN:VCARD',
     'VERSION:3.0',
     `FN:ICE - ${profile.full_name || 'Patient'} (${profile.blood_group || 'N/A'})`,
     primaryContact?.phone_number ? `TEL;TYPE=CELL:${primaryContact.phone_number}` : '',
-    `NOTE:Age: ${profile.age || 'N/A'} | Blood: ${profile.blood_group || 'Unknown'} | Allergies: ${
-      profile.allergies?.length ? profile.allergies.join(', ') : 'None'
-    } | Conditions: ${
-      profile.chronic_conditions?.length ? profile.chronic_conditions.join(', ') : 'None'
-    } | Meds: ${
-      profile.medications?.length ? profile.medications.join(', ') : 'None'
-    } | Instructions: ${(profile.medical_notes || '').trim().slice(0, 120) || 'None'} | ICE: ${contactStr}`,
+    secondaryContact?.phone_number ? `TEL;TYPE=HOME:${secondaryContact.phone_number}` : '',
+    `NOTE:Age: ${profile.age || 'N/A'} | Blood: ${profile.blood_group || 'Unknown'} | ICE: ${contactSummary} | Full records require Hospital ID`,
     'END:VCARD'
   ]
     .filter(Boolean)
@@ -103,12 +100,10 @@ export function buildQrPayloads(profile, origin) {
     id: profile.id,
     n: profile.full_name,
     ...(profile.age ? { a: profile.age } : {}),
+    ...(profile.gender ? { g: profile.gender } : {}),
     ...(profile.blood_group ? { b: profile.blood_group } : {}),
-    ...(profile.allergies?.length ? { al: profile.allergies.slice(0, 4) } : {}),
-    ...(profile.chronic_conditions?.length ? { cc: profile.chronic_conditions.slice(0, 3) } : {}),
-    ...(profile.medications?.length ? { m: profile.medications.slice(0, 3) } : {}),
-    ...(profile.medical_notes ? { mn: profile.medical_notes.slice(0, 140) } : {}),
-    ec: (profile.emergency_contacts || []).slice(0, 3).map((c) => ({
+    as: profile.auto_sos_on_scan === false ? 0 : 1,
+    ec: (profile.emergency_contacts || []).slice(0, 2).map((c) => ({
       n: c.name,
       r: c.relationship,
       p: c.phone_number
@@ -119,9 +114,9 @@ export function buildQrPayloads(profile, origin) {
   const hybridUrl = `${primaryUrl}#d=${encodedFragment}`;
 
   const primaryPhone = primaryContact?.phone_number || '';
-  const offlineSmsBody = `[SEMS SOS] ${profile.full_name} needs urgent help! Blood: ${profile.blood_group || 'Unknown'} | Allergies: ${profile.allergies?.length ? profile.allergies.slice(0, 3).join(', ') : 'None'}`;
+  const offlineSmsBody = `[SEMS SOS] ${profile.full_name} needs urgent help! Blood: ${profile.blood_group || 'Unknown'}`;
   const offlineSmsQr = primaryPhone ? `SMSTO:${primaryPhone}:${offlineSmsBody}` : offlinePlainText;
-  const allNumbers = (profile.emergency_contacts || []).map((c) => c.phone_number).filter(Boolean).join(',');
+  const allNumbers = (profile.emergency_contacts || []).slice(0, 2).map((c) => c.phone_number).filter(Boolean).join(',');
 
   return {
     smart_dual_text: offlinePlusOnlineText,

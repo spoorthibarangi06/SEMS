@@ -17,8 +17,26 @@ export function stopSpeaking() {
   window.speechSynthesis.cancel();
 }
 
-export function buildMedicalSpeechScript(profile, mode = 'full') {
+export function buildMedicalSpeechScript(profile, mode = 'public', { includeSensitive = false } = {}) {
   if (!profile) return 'No medical profile loaded.';
+  const topContacts = (profile.emergency_contacts || []).slice(0, 2);
+  const contactsText = topContacts.length
+    ? topContacts
+        .map((c, idx) => `${idx === 0 ? 'Primary' : 'Secondary'} emergency contact is ${c.name}, ${c.relationship}.`)
+        .join(' ')
+    : 'No emergency contacts listed.';
+
+  if (!includeSensitive) {
+    return [
+      `Emergency Profile for ${profile.full_name}${profile.age ? `, age ${profile.age}` : ''}.`,
+      `Blood group: ${profile.blood_group || 'Unknown'}.`,
+      contactsText,
+      'Detailed medical history is protected and requires Hospital ID access.'
+    ]
+      .filter(Boolean)
+      .join(' ');
+  }
+
   const allergiesText = profile.allergies?.length
     ? `Critical allergies: ${profile.allergies.join(', ')}.`
     : 'No known allergies listed.';
@@ -34,12 +52,9 @@ export function buildMedicalSpeechScript(profile, mode = 'full') {
     ? `Current medications: ${profile.medications.join(', ')}.`
     : '';
   const notesText = profile.medical_notes ? `Emergency instructions: ${profile.medical_notes}.` : '';
-  const contactsText = profile.emergency_contacts?.length
-    ? `Primary emergency contact is ${profile.emergency_contacts[0].name}, ${profile.emergency_contacts[0].relationship}.`
-    : '';
 
   return [
-    `Emergency Medical Profile for ${profile.full_name}${profile.age ? `, age ${profile.age}` : ''}.`,
+    `Hospital Emergency Medical Record for ${profile.full_name}${profile.age ? `, age ${profile.age}` : ''}.`,
     `Blood group: ${profile.blood_group || 'Unknown'}.`,
     allergiesText,
     conditionsText,

@@ -104,18 +104,18 @@ export async function exportStandardQrPdf(qrText, profile) {
 
   doc.setTextColor(71, 85, 105);
   doc.setFontSize(10);
-  doc.text(
-    `Allergies: ${(profile.allergies || []).join(', ') || 'None listed'}`,
-    105,
-    208,
-    { align: 'center', maxWidth: 170 }
-  );
-  const ice = profile.emergency_contacts?.[0];
-  if (ice) {
-    doc.text(`Primary ICE Contact: ${ice.name} (${ice.relationship}) - ${ice.phone_number}`, 105, 222, {
-      align: 'center'
-    });
-  }
+  const topContacts = (profile.emergency_contacts || []).slice(0, 2);
+  topContacts.forEach((ice, idx) => {
+    doc.text(
+      `Emergency Contact #${idx + 1}: ${ice.name} (${ice.relationship}) - ${ice.phone_number}`,
+      105,
+      208 + idx * 10,
+      { align: 'center' }
+    );
+  });
+  doc.text('Full medical history, allergies, and documents require verified Hospital ID access.', 105, 232, {
+    align: 'center'
+  });
   doc.text(`QR ID: ${profile.id} | High Error Correction (Level H - 30% damage tolerance)`, 105, 275, {
     align: 'center'
   });
@@ -170,37 +170,39 @@ export async function renderWalletCardCanvas(qrText, profile) {
     225
   );
 
-  // Critical Allergies box
-  ctx.fillStyle = '#FEF2F2';
-  ctx.strokeStyle = '#FECACA';
+  // Privacy Notice & Priority Contacts box (never prints sensitive medical history)
+  ctx.fillStyle = '#EFF6FF';
+  ctx.strokeStyle = '#BFDBFE';
   ctx.lineWidth = 2;
   roundRect(ctx, 42, 255, 520, 140, 14);
   ctx.fill();
   ctx.stroke();
 
-  ctx.fillStyle = '#B91C1C';
+  ctx.fillStyle = '#1D4ED8';
   ctx.font = 'bold 20px system-ui, sans-serif';
-  ctx.fillText('CRITICAL ALLERGIES & CONDITIONS', 62, 290);
+  ctx.fillText('PRIVACY-PROTECTED EMERGENCY QR', 62, 290);
 
   ctx.fillStyle = '#0F172A';
-  ctx.font = '600 22px system-ui, sans-serif';
-  const allergiesStr = (profile.allergies || []).slice(0, 3).join(', ') || 'None listed';
-  const condStr = (profile.chronic_conditions || []).slice(0, 2).join(', ') || 'None listed';
-  ctx.fillText(`Allergies: ${allergiesStr.slice(0, 36)}`, 62, 330);
-  ctx.fillText(`Conditions: ${condStr.slice(0, 35)}`, 62, 368);
+  ctx.font = '600 20px system-ui, sans-serif';
+  ctx.fillText('Scan captures live GPS & alerts ICE contacts.', 62, 330);
+  ctx.fillText('Full medical records require Hospital ID.', 62, 366);
 
-  // ICE Contact
-  const ice = profile.emergency_contacts?.[0];
+  // Top 2 ICE Contacts
+  const ice1 = profile.emergency_contacts?.[0];
+  const ice2 = profile.emergency_contacts?.[1];
   ctx.fillStyle = '#0F172A';
   ctx.font = 'bold 22px system-ui, sans-serif';
-  ctx.fillText('PRIMARY ICE CONTACT', 42, 448);
+  ctx.fillText('PRIORITY EMERGENCY CONTACTS', 42, 442);
   ctx.fillStyle = '#1E293B';
-  ctx.font = '600 24px system-ui, sans-serif';
+  ctx.font = '600 22px system-ui, sans-serif';
   ctx.fillText(
-    ice ? `${ice.name} (${ice.relationship}) — ${ice.phone_number}` : 'No emergency contact added',
+    ice1 ? `#1 ${ice1.name} (${ice1.relationship}) — ${ice1.phone_number}` : 'No emergency contact added',
     42,
-    485
+    478
   );
+  if (ice2) {
+    ctx.fillText(`#2 ${ice2.name} (${ice2.relationship}) — ${ice2.phone_number}`, 42, 514);
+  }
 
   ctx.fillStyle = '#64748B';
   ctx.font = '500 18px system-ui, sans-serif';
@@ -340,28 +342,32 @@ export async function renderLockscreenWallpaperCanvas(qrText, profile) {
   ctx.font = 'bold 32px system-ui, sans-serif';
   ctx.fillText(`BLOOD GROUP: ${profile.blood_group || 'UNKNOWN'}`, 540, 1455);
 
-  // Critical summary pill at bottom
-  ctx.fillStyle = 'rgba(220, 38, 38, 0.22)';
-  ctx.strokeStyle = '#EF4444';
+  // Privacy-safe Emergency Contact summary pill at bottom (no allergies printed)
+  ctx.fillStyle = 'rgba(37, 99, 235, 0.22)';
+  ctx.strokeStyle = '#60A5FA';
   ctx.lineWidth = 3;
   roundRect(ctx, 80, 1525, 920, 210, 28);
   ctx.fill();
   ctx.stroke();
 
-  ctx.fillStyle = '#FCA5A5';
+  ctx.fillStyle = '#93C5FD';
   ctx.font = 'bold 26px system-ui, sans-serif';
-  ctx.fillText('CRITICAL ALLERGIES & ICE CONTACT', 540, 1580);
+  ctx.fillText('PRIORITY EMERGENCY CONTACTS', 540, 1580);
 
+  const ice1 = profile.emergency_contacts?.[0];
+  const ice2 = profile.emergency_contacts?.[1];
   ctx.fillStyle = '#FFFFFF';
   ctx.font = '600 28px system-ui, sans-serif';
-  const allergyLine = (profile.allergies || []).slice(0, 3).join(', ') || 'None listed';
-  ctx.fillText(`Allergies: ${allergyLine.slice(0, 42)}`, 540, 1635);
-
-  const ice = profile.emergency_contacts?.[0];
-  ctx.fillStyle = '#E2E8F0';
-  ctx.font = '600 28px system-ui, sans-serif';
   ctx.fillText(
-    ice ? `ICE: ${ice.name} (${ice.phone_number})` : 'Scan QR to alert emergency contacts',
+    ice1 ? `#1 ${ice1.name} (${ice1.phone_number})` : 'Scan QR to alert emergency contacts',
+    540,
+    1635
+  );
+
+  ctx.fillStyle = '#E2E8F0';
+  ctx.font = '600 26px system-ui, sans-serif';
+  ctx.fillText(
+    ice2 ? `#2 ${ice2.name} (${ice2.phone_number})` : 'Full medical records protected by Hospital ID',
     540,
     1690
   );
