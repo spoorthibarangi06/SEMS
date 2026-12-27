@@ -25,12 +25,12 @@ export default function LandingPage({ navigate, demoProfileId, currentUser }) {
               <ShieldAlert size={15} /> Smart Emergency Medical System (SEMS)
             </div>
             <h1 style={{ fontSize: 'clamp(1.75rem, 3.8vw, 2.65rem)', lineHeight: 1.12, margin: '0 0 0.85rem' }}>
-              One QR Scan. Automatic Emergency View, SMS &amp; Call Dispatch.
+              One QR Scan. Instant Emergency View, Manual SOS &amp; Call Dispatch.
             </h1>
             <p style={{ color: 'var(--text-muted)', fontSize: '1.03rem', lineHeight: 1.55, margin: '0 0 1.4rem' }}>
               Keep your vital blood group, severe allergies, chronic conditions, and emergency contacts on a
               damage-resistant QR keychain, wallet card, or phone lockscreen. When scanned, responders get
-              hands-free voice guidance and an automatic online or offline SMS alert is dispatched immediately.
+              hands-free voice guidance and can trigger an online or offline SOS alert with one click.
             </p>
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.75rem' }}>
               {currentUser ? (
@@ -43,7 +43,7 @@ export default function LandingPage({ navigate, demoProfileId, currentUser }) {
                 </button>
               )}
               <button className="btn btn-primary" onClick={() => navigate(`/sos/${demoProfileId}`)}>
-                <ShieldAlert size={18} /> Demo Emergency View (Auto-SOS)
+                <ShieldAlert size={18} /> Demo Emergency View
               </button>
               <button className="btn btn-outline" onClick={() => navigate('/scan')}>
                 <ScanLine size={18} /> Scan QR Code
@@ -83,9 +83,9 @@ export default function LandingPage({ navigate, demoProfileId, currentUser }) {
                 </div>
               </div>
               <div style={{ background: 'rgba(220,38,38,0.2)', padding: '0.85rem', borderRadius: '12px', border: '1px solid rgba(248,113,113,0.4)' }}>
-                <div style={{ fontSize: '0.75rem', color: '#fca5a5' }}>STEP 2 — MANDATORY GPS &amp; AUTO-SOS</div>
+                <div style={{ fontSize: '0.75rem', color: '#fca5a5' }}>STEP 2 — GPS CAPTURE &amp; MANUAL SOS</div>
                 <div style={{ fontWeight: 700, marginTop: '0.2rem' }}>
-                  Every scan captures live GPS &amp; alerts contacts online or via cellular sms: fallback
+                  Captures GPS &amp; lets responder send SOS online or via offline cellular sms: fallback
                 </div>
               </div>
               <div style={{ background: 'rgba(37,99,235,0.22)', padding: '0.85rem', borderRadius: '12px', border: '1px solid rgba(96,165,250,0.4)' }}>

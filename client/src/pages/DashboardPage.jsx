@@ -56,7 +56,6 @@ export default function DashboardPage({ token, profile, setProfile, onLogout, na
   const [conditionsText, setConditionsText] = useState((profile?.chronic_conditions || []).join(', '));
   const [medsText, setMedsText] = useState((profile?.medications || []).join('\n'));
   const [medicalNotes, setMedicalNotes] = useState(profile?.medical_notes || '');
-  const [autoSos, setAutoSos] = useState(profile?.auto_sos_on_scan !== false);
 
   // Contacts form state
   const [contactName, setContactName] = useState('');
@@ -90,7 +89,6 @@ export default function DashboardPage({ token, profile, setProfile, onLogout, na
     setConditionsText((profile.chronic_conditions || []).join(', '));
     setMedsText((profile.medications || []).join('\n'));
     setMedicalNotes(profile.medical_notes || '');
-    setAutoSos(profile.auto_sos_on_scan !== false);
     cacheEmergencyProfile(profile);
   }, [profile]);
 
@@ -282,7 +280,7 @@ export default function DashboardPage({ token, profile, setProfile, onLogout, na
           chronic_conditions: conditionsText,
           medications: medsText,
           medical_notes: medicalNotes,
-          auto_sos_on_scan: autoSos
+          auto_sos_on_scan: false
         })
       });
       setProfile(data.profile);
@@ -542,23 +540,6 @@ export default function DashboardPage({ token, profile, setProfile, onLogout, na
               onChange={(e) => setMedicalNotes(e.target.value)}
             />
           </div>
-
-          <label
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: '0.65rem',
-              padding: '0.85rem',
-              background: 'var(--emergency-soft)',
-              borderRadius: '12px',
-              border: '1px solid #fecaca',
-              fontWeight: 700,
-              cursor: 'pointer'
-            }}
-          >
-            <input type="checkbox" checked={autoSos} onChange={(e) => setAutoSos(e.target.checked)} />
-            Automatically dispatch SOS SMS &amp; emergency call immediately when QR is scanned (zero manual clicks)
-          </label>
 
           <button className="btn btn-emergency" disabled={saving}>
             <Save size={18} /> {saving ? 'Saving Profile...' : 'Save Medical Profile'}
@@ -860,7 +841,7 @@ export default function DashboardPage({ token, profile, setProfile, onLogout, na
                   className={`tab ${qrPayloadType === 'primary' ? 'active' : ''}`}
                   onClick={() => setQrPayloadType('primary')}
                 >
-                  Online Auto-SOS URL
+                  Online Emergency URL
                 </button>
                 <button
                   type="button"
@@ -1093,7 +1074,7 @@ export default function DashboardPage({ token, profile, setProfile, onLogout, na
 
           {alerts.length === 0 ? (
             <p style={{ color: 'var(--text-muted)' }}>
-              No SOS alerts recorded yet. Open your Live Emergency Page to test Auto-SOS &amp; SMS dispatch.
+              No SOS alerts recorded yet. Open your Live Emergency Page to trigger a manual SOS &amp; SMS dispatch.
             </p>
           ) : (
             <div style={{ display: 'grid', gap: '0.8rem' }}>

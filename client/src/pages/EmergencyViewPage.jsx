@@ -80,7 +80,6 @@ export default function EmergencyViewPage({
   const [unlockError, setUnlockError] = useState('');
   const [hospitalUnlocked, setHospitalUnlocked] = useState(null);
 
-  const autoTriggeredForIdRef = useRef(null);
   const recognitionRef = useRef(null);
 
   const effectiveOffline = !isOnline || simulateOffline;
@@ -116,7 +115,6 @@ export default function EmergencyViewPage({
       setError('');
       setProfile(null);
       setLastAlert(null);
-      autoTriggeredForIdRef.current = null;
 
       // 1) Try embedded QR hash first for instant zero-latency render while network fetches
       const hashProfile = decodeHashProfile(window.location.hash);
@@ -180,7 +178,7 @@ export default function EmergencyViewPage({
     };
   }, [profileId]);
 
-  // Capture live GPS on every emergency page load regardless of auto-SOS setting
+  // Capture live GPS on every emergency page load (SOS itself is triggered manually by click or voice)
   useEffect(() => {
     let active = true;
     captureCurrentPosition(4500).then((pos) => {
@@ -190,15 +188,6 @@ export default function EmergencyViewPage({
       active = false;
     };
   }, [profileId]);
-
-  // AUTO-SOS ON QR SCAN: Dispatch online SMS & location in background (never blocks viewing emergency info)
-  useEffect(() => {
-    if (!profile || profile.auto_sos_on_scan === false) return;
-    if (autoTriggeredForIdRef.current === profile.id) return;
-    autoTriggeredForIdRef.current = profile.id;
-
-    runSosDispatch('scan_auto', false);
-  }, [profile]);
 
   async function runSosDispatch(triggeredBy = 'manual_button', autoLaunchNativeSms = true) {
     if (!profile) return;
@@ -509,7 +498,7 @@ export default function EmergencyViewPage({
           </div>
         )}
 
-        {/* AUTO-SOS & SMS DISPATCH STATUS CARD */}
+        {/* MANUAL SOS & SMS DISPATCH CARD */}
         <section
           className="sos-card"
           style={{
@@ -520,10 +509,10 @@ export default function EmergencyViewPage({
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.75rem', flexWrap: 'wrap' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: '0.55rem', fontWeight: 800, fontSize: '1.02rem' }}>
               <span className={`pulse-dot ${lastAlert?.offline_queued ? 'pulse-dot-red' : ''}`} />
-              {sosState === 'sending' && 'Automatically Dispatching SOS SMS & Emergency Call...'}
-              {sosState === 'sent' && !lastAlert?.offline_queued && 'AUTO-SMS SENT & AUTO-CALL INITIATED ON SCAN'}
-              {sosState === 'sent' && lastAlert?.offline_queued && 'OFFLINE AUTO-SOS TRIGGERED — CELLULAR SMS READY'}
-              {sosState === 'idle' && 'SOS Alert Ready'}
+              {sosState === 'sending' && 'Dispatching SOS SMS & Emergency Call...'}
+              {sosState === 'sent' && !lastAlert?.offline_queued && 'SOS SMS SENT & EMERGENCY CALL INITIATED'}
+              {sosState === 'sent' && lastAlert?.offline_queued && 'OFFLINE SOS TRIGGERED — CELLULAR SMS READY'}
+              {sosState === 'idle' && 'SOS Alert Ready — Tap Button to Alert Contacts'}
               {sosState === 'error' && 'SOS Dispatch Needs Manual Retry'}
             </div>
 
@@ -566,7 +555,7 @@ export default function EmergencyViewPage({
 
               {lastAlert.sms_recipients?.length > 0 && (
                 <div>
-                  <strong>Auto-SMS Targets:</strong>{' '}
+                  <strong>SOS SMS Targets:</strong>{' '}
                   {lastAlert.sms_recipients
                     .map((r) => `${r.name} (${r.phone_number})${r.delivered ? ' ✓' : ''}`)
                     .join(' • ')}
@@ -575,7 +564,7 @@ export default function EmergencyViewPage({
 
               {lastAlert.call_target && (
                 <div>
-                  <strong>Auto-Call Dispatch:</strong>{' '}
+                  <strong>Emergency Call Dispatch:</strong>{' '}
                   {lastAlert.call_target.name} ({lastAlert.call_target.phone_number}) —{' '}
                   <span style={{ textTransform: 'uppercase', fontWeight: 700 }}>{lastAlert.call_status}</span>
                 </div>
@@ -629,26 +618,30 @@ export default function EmergencyViewPage({
 
           {/* Action buttons >= 48x48px */}
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: '0.65rem', marginTop: '0.9rem' }}>
+            <button
+              type="button"
+              className="btn btn-emergency"
+              style={{ minHeight: '56px', fontSize: '1rem' }}
+              onClick={() => runSosDispatch('manual_button', true)}
+              disabled={sosState === 'sending'}
+            >
+              {lastAlert ? <RefreshCw size={18} /> : <ShieldAlert size={20} />}
+              {sosState === 'sending'
+                ? 'Dispatching SOS...'
+                : lastAlert
+                  ? 'Re-Send SOS Alert'
+                  : 'Send SOS Alert'}
+            </button>
             {fallbackSmsUri && (
               <a
                 href={fallbackSmsUri}
-                className="btn btn-emergency"
-                style={{ minHeight: '56px', fontSize: '1rem' }}
+                className="btn btn-outline"
+                style={{ minHeight: '56px', background: '#1e293b', color: '#fff', borderColor: '#475569' }}
               >
                 <MessageSquare size={20} />
                 {effectiveOffline ? 'SEND OFFLINE CELLULAR SMS' : 'OPEN PHONE SMS APP'}
               </a>
             )}
-            <button
-              type="button"
-              className="btn btn-outline"
-              style={{ minHeight: '56px', background: '#1e293b', color: '#fff', borderColor: '#475569' }}
-              onClick={() => runSosDispatch('manual_button', true)}
-              disabled={sosState === 'sending'}
-            >
-              <RefreshCw size={18} />
-              {sosState === 'sending' ? 'Dispatching...' : 'Re-Send SOS Alert'}
-            </button>
           </div>
         </section>
 
