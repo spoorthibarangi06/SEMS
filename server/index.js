@@ -27,6 +27,7 @@ import {
   getSosHistory,
   getSosAlertById,
   insertSosAlert,
+  updateSosAlertDeviceStatus,
   formatPublicEmergencyProfile,
   formatHospitalEmergencyProfile,
   sanitizeHospital,
@@ -654,6 +655,7 @@ export function createApp(securityConfig = {}) {
       };
     }
 
+    const triggeredBy = body.triggered_by || 'manual_button';
     const messageBody = buildSosMessage({
       profile,
       latitude: loc.latitude,
@@ -661,21 +663,46 @@ export function createApp(securityConfig = {}) {
       accuracy: loc.accuracy,
       mode: resolvedMode,
       scannerRole,
+      triggeredBy,
       timestamp
     });
 
-    const [dispatchResult, callResult] = await Promise.all([
-      dispatchSmsToContacts({
-        contacts: profile.emergency_contacts,
-        messageBody
-      }),
-      dispatchAutomatedEmergencyCall({
-        profile,
-        contacts: profile.emergency_contacts,
-        latitude: loc.latitude,
-        longitude: loc.longitude
-      })
-    ]);
+    let dispatchResult;
+    let callResult;
+    if (body.delivery_channel === 'device_sms') {
+      const contacts = profile.emergency_contacts || [];
+      dispatchResult = {
+        provider: 'device_cellular_sms',
+        status: contacts.length ? 'sent_via_device' : 'no_contacts',
+        results: contacts.map((c) => ({
+          name: c.name,
+          relationship: c.relationship,
+          phone_number: c.phone_number,
+          delivered: true,
+          provider: 'device_cellular_sms',
+          external_id: null,
+          error: null
+        }))
+      };
+      callResult = {
+        status: contacts.length ? 'awaiting_permission' : 'no_contacts',
+        target: contacts[0] || null,
+        provider: 'device_dialer'
+      };
+    } else {
+      [dispatchResult, callResult] = await Promise.all([
+        dispatchSmsToContacts({
+          contacts: profile.emergency_contacts,
+          messageBody
+        }),
+        dispatchAutomatedEmergencyCall({
+          profile,
+          contacts: profile.emergency_contacts,
+          latitude: loc.latitude,
+          longitude: loc.longitude
+        })
+      ]);
+    }
 
     await insertSosAlert({
       alert_id: alertId,
@@ -687,7 +714,7 @@ export function createApp(securityConfig = {}) {
       sms_status: dispatchResult.status,
       sms_recipients: dispatchResult.results,
       message_body: messageBody,
-      triggered_by: body.triggered_by || 'scan_auto',
+      triggered_by: triggeredBy,
       scanner_role: scannerRole,
       triggered_at: timestamp
     });
@@ -756,6 +783,38 @@ export function createApp(securityConfig = {}) {
       return res.status(result.statusCode).json(result.payload);
     } catch (err) {
       return res.status(500).json({ error: err.message || 'SOS dispatch failed' });
+    }
+  });
+
+  app.post('/api/sos/:id/alert/:alertId/device-fallback', sosTriggerRateLimiter, async (req, res) => {
+    try {
+      const profileId = extractProfileId(req.params.id);
+      const profile = await getProfileById(profileId);
+      if (!profile) {
+        return res.status(404).json({ error: 'Emergency medical profile not found' });
+      }
+
+      const { action } = req.body || {};
+      if (action === 'call_permission_granted') {
+        return res.json({
+          ok: true,
+          call_status: 'initiated_via_device'
+        });
+      }
+
+      const updated = await updateSosAlertDeviceStatus(req.params.alertId, profileId, {
+        sms_status: 'sent_via_device',
+        mark_recipients_device_sent: true
+      });
+      if (!updated) {
+        return res.status(404).json({ error: 'SOS alert not found' });
+      }
+      return res.json({
+        ok: true,
+        sms_status: updated.sms_status
+      });
+    } catch (err) {
+      return res.status(500).json({ error: err.message || 'Failed to update device fallback status' });
     }
   });
 

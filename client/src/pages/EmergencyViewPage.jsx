@@ -67,6 +67,7 @@ export default function EmergencyViewPage({
 
   const [sosState, setSosState] = useState('idle'); // 'idle' | 'sending' | 'sent' | 'error'
   const [lastAlert, setLastAlert] = useState(null);
+  const [callPermissionPending, setCallPermissionPending] = useState(false);
   const [syncedNotice, setSyncedNotice] = useState('');
 
   const [speaking, setSpeaking] = useState(false);
@@ -202,6 +203,7 @@ export default function EmergencyViewPage({
         autoLaunchNativeSms
       });
       setLastAlert(result);
+      setCallPermissionPending(Boolean(result.tel_uri && result.call_status !== 'initiated'));
       if (result.latitude !== null && result.longitude !== null) {
         setScanLocation({
           latitude: result.latitude,
@@ -235,6 +237,59 @@ export default function EmergencyViewPage({
       }
     } catch {
       setSosState('error');
+    }
+  }
+
+  async function handleAllowEmergencyCall() {
+    if (!lastAlert?.tel_uri) return;
+    setCallPermissionPending(false);
+    setLastAlert((prev) => (prev ? { ...prev, call_status: 'initiated_via_device' } : prev));
+    if (lastAlert.alert_id && navigator.onLine && !effectiveOffline) {
+      fetch(`/api/sos/${profileId}/alert/${lastAlert.alert_id}/device-fallback`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'call_permission_granted' })
+      }).catch(() => {});
+    }
+    window.location.href = lastAlert.tel_uri;
+  }
+
+  function handleDeclineEmergencyCall() {
+    setCallPermissionPending(false);
+    setLastAlert((prev) => (prev ? { ...prev, call_status: 'declined_by_user' } : prev));
+  }
+
+  function handlePhoneSmsClick() {
+    if (
+      lastAlert?.alert_id &&
+      lastAlert.sms_status !== 'sent' &&
+      lastAlert.sms_status !== 'sent_via_device' &&
+      navigator.onLine &&
+      !effectiveOffline
+    ) {
+      fetch(`/api/sos/${profileId}/alert/${lastAlert.alert_id}/device-fallback`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'device_sms_launched' })
+      })
+        .then((r) => {
+          if (r.ok) {
+            setLastAlert((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    sms_status: 'sent_via_device',
+                    sms_recipients: (prev.sms_recipients || []).map((rec) => ({
+                      ...rec,
+                      delivered: true,
+                      provider: rec.delivered ? rec.provider : 'device_cellular_sms'
+                    }))
+                  }
+                : prev
+            );
+          }
+        })
+        .catch(() => {});
     }
   }
 
@@ -499,26 +554,38 @@ export default function EmergencyViewPage({
         )}
 
         {/* MANUAL SOS & SMS DISPATCH CARD */}
+        {(() => {
+          const smsSucceeded =
+            lastAlert && ['sent', 'sent_via_device'].includes(lastAlert.sms_status) && !lastAlert.offline_queued;
+          const cardBg = smsSucceeded ? '#052e16' : '#2a1215';
+          const cardBorder = smsSucceeded ? '#22c55e' : '#ef4444';
+          return (
         <section
           className="sos-card"
           style={{
-            background: sosState === 'sent' && !lastAlert?.offline_queued ? '#052e16' : '#2a1215',
-            border: `2px solid ${sosState === 'sent' && !lastAlert?.offline_queued ? '#22c55e' : '#ef4444'}`
+            background: cardBg,
+            border: `2px solid ${cardBorder}`
           }}
         >
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.75rem', flexWrap: 'wrap' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: '0.55rem', fontWeight: 800, fontSize: '1.02rem' }}>
-              <span className={`pulse-dot ${lastAlert?.offline_queued ? 'pulse-dot-red' : ''}`} />
-              {sosState === 'sending' && 'Dispatching SOS SMS & Emergency Call...'}
-              {sosState === 'sent' && !lastAlert?.offline_queued && 'SOS SMS SENT & EMERGENCY CALL INITIATED'}
-              {sosState === 'sent' && lastAlert?.offline_queued && 'OFFLINE SOS TRIGGERED — CELLULAR SMS READY'}
+              <span className={`pulse-dot ${!smsSucceeded ? 'pulse-dot-red' : ''}`} />
+              {sosState === 'sending' && 'Dispatching SOS Alert & Capturing Location...'}
+              {sosState === 'sent' && lastAlert?.sms_status === 'sent' && 'SOS SMS SENT & LOGGED'}
+              {sosState === 'sent' &&
+                lastAlert?.sms_status === 'sent_via_device' &&
+                'SOS SMS LAUNCHED ON PHONE — CONFIRM CALL BELOW'}
+              {sosState === 'sent' &&
+                lastAlert?.sms_status === 'failed' &&
+                'SERVER SMS BLOCKED — TAP PHONE SMS BELOW'}
+              {sosState === 'sent' && lastAlert?.offline_queued && 'OFFLINE SOS READY — SEND CELLULAR SMS'}
               {sosState === 'idle' && 'SOS Alert Ready — Tap Button to Alert Contacts'}
               {sosState === 'error' && 'SOS Dispatch Needs Manual Retry'}
             </div>
 
             {lastAlert && (
               <span className="chip" style={{ background: 'rgba(255,255,255,0.14)', color: '#fff', fontSize: '0.76rem' }}>
-                {lastAlert.mode.toUpperCase()}
+                {(lastAlert.sms_status || lastAlert.mode).toUpperCase()}
               </span>
             )}
           </div>
@@ -564,9 +631,52 @@ export default function EmergencyViewPage({
 
               {lastAlert.call_target && (
                 <div>
-                  <strong>Emergency Call Dispatch:</strong>{' '}
+                  <strong>Emergency Call Status:</strong>{' '}
                   {lastAlert.call_target.name} ({lastAlert.call_target.phone_number}) —{' '}
-                  <span style={{ textTransform: 'uppercase', fontWeight: 700 }}>{lastAlert.call_status}</span>
+                  <span style={{ textTransform: 'uppercase', fontWeight: 700 }}>
+                    {lastAlert.call_status === 'awaiting_permission'
+                      ? 'PERMISSION REQUIRED'
+                      : lastAlert.call_status === 'initiated_via_device'
+                        ? 'DIALER OPENED'
+                        : lastAlert.call_status}
+                  </span>
+                </div>
+              )}
+
+              {/* Call Permission Prompt (asks permission before dialing!) */}
+              {callPermissionPending && lastAlert.call_target && lastAlert.tel_uri && (
+                <div
+                  style={{
+                    marginTop: '0.35rem',
+                    padding: '0.85rem',
+                    borderRadius: '12px',
+                    background: 'rgba(30, 58, 138, 0.55)',
+                    border: '1px solid #60a5fa',
+                    display: 'grid',
+                    gap: '0.55rem'
+                  }}
+                >
+                  <div style={{ fontWeight: 800, color: '#bfdbfe' }}>
+                    Permission Required: Call {lastAlert.call_target.name} ({lastAlert.call_target.phone_number})?
+                  </div>
+                  <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+                    <button
+                      type="button"
+                      className="btn btn-success btn-sm"
+                      style={{ minHeight: '48px' }}
+                      onClick={handleAllowEmergencyCall}
+                    >
+                      <PhoneCall size={17} /> Allow &amp; Call Now
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-outline btn-sm"
+                      style={{ minHeight: '48px', background: '#1e293b', color: '#fff', borderColor: '#475569' }}
+                      onClick={handleDeclineEmergencyCall}
+                    >
+                      Not Now
+                    </button>
+                  </div>
                 </div>
               )}
 
@@ -635,6 +745,7 @@ export default function EmergencyViewPage({
             {fallbackSmsUri && (
               <a
                 href={fallbackSmsUri}
+                onClick={handlePhoneSmsClick}
                 className="btn btn-outline"
                 style={{ minHeight: '56px', background: '#1e293b', color: '#fff', borderColor: '#475569' }}
               >
@@ -644,6 +755,8 @@ export default function EmergencyViewPage({
             )}
           </div>
         </section>
+          );
+        })()}
 
         {/* INTEGRATED VOICE ASSISTANT (MINIMAL PUBLIC VIEW) */}
         <section className="sos-card">

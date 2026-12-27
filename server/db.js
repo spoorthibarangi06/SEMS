@@ -895,6 +895,42 @@ export async function insertSosAlert(alert) {
   );
 }
 
+export async function updateSosAlertDeviceStatus(alertId, profileId, { sms_status, mark_recipients_device_sent = false }) {
+  await initDb();
+  const row = await queryOne('SELECT * FROM sos_alerts WHERE alert_id = ? AND user_id = ?', [alertId, profileId]);
+  if (!row) return null;
+
+  const dek = await getProfileDek(profileId);
+  let recipients = [];
+  try {
+    const raw = decryptField(row.sms_recipients_enc, '', dek) || row.sms_recipients || '[]';
+    recipients = JSON.parse(raw);
+  } catch {
+    recipients = [];
+  }
+
+  if (mark_recipients_device_sent && Array.isArray(recipients)) {
+    recipients = recipients.map((r) => ({
+      ...r,
+      delivered: true,
+      provider: r.delivered ? r.provider : 'device_cellular_sms',
+      error: null
+    }));
+  }
+
+  const nextStatus = sms_status || row.sms_status;
+  const serialized = JSON.stringify(recipients);
+  await execute(
+    `UPDATE sos_alerts
+     SET sms_status = ?,
+         sms_recipients = ?,
+         sms_recipients_enc = ?
+     WHERE alert_id = ? AND user_id = ?`,
+    [nextStatus, serialized, encryptField(serialized, dek), alertId, profileId]
+  );
+  return queryOne('SELECT * FROM sos_alerts WHERE alert_id = ? AND user_id = ?', [alertId, profileId]);
+}
+
 export async function getRawEncryptedProfile(profileId) {
   await initDb();
   return queryOne('SELECT allergies_enc FROM medical_profiles WHERE id = ?', [profileId]);

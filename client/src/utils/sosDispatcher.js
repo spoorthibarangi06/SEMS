@@ -211,17 +211,53 @@ export async function triggerSosAlert({
 
       if (resp.ok) {
         const data = await resp.json();
-        if (typeof data.alert?.latitude === 'number' && typeof data.alert?.longitude === 'number') {
+        const alertObj = { ...data.alert };
+        if (typeof alertObj.latitude === 'number' && typeof alertObj.longitude === 'number') {
           saveLastKnownLocation({
-            latitude: data.alert.latitude,
-            longitude: data.alert.longitude,
-            accuracy: data.alert.accuracy
+            latitude: alertObj.latitude,
+            longitude: alertObj.longitude,
+            accuracy: alertObj.accuracy
           });
         }
-        const smsUri = data.sms_uri || buildSmsUri(contacts, data.alert.message_body);
+        const smsUri = data.sms_uri || buildSmsUri(contacts, alertObj.message_body);
         const telUri = data.tel_uri || (contacts[0]?.phone_number ? `tel:${contacts[0].phone_number}` : null);
+
+        // If cloud SMS failed (e.g. India DLT/trial restrictions), hand off to device's native SMS app
+        // and confirm device handoff so SOS log records sent_via_device instead of failed.
+        if (
+          (alertObj.sms_status === 'failed' || alertObj.sms_status === 'partial') &&
+          autoLaunchNativeSms &&
+          smsUri
+        ) {
+          const launched = attemptSmsIntentLaunch(smsUri);
+          if (launched) {
+            try {
+              const fbResp = await fetch(`/api/sos/${profile.id}/alert/${alertObj.alert_id}/device-fallback`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ action: 'device_sms_launched' })
+              });
+              if (fbResp.ok) {
+                alertObj.sms_status = 'sent_via_device';
+                alertObj.sms_recipients = (alertObj.sms_recipients || []).map((r) => ({
+                  ...r,
+                  delivered: true,
+                  provider: r.delivered ? r.provider : 'device_cellular_sms',
+                  error: null
+                }));
+              }
+            } catch {
+              // ignore network errors during device fallback confirmation
+            }
+          }
+        }
+
+        if (alertObj.call_status !== 'initiated' && telUri) {
+          alertObj.call_status = 'awaiting_permission';
+        }
+
         return {
-          ...data.alert,
+          ...alertObj,
           maps_url: data.maps_url || mapsUrl,
           sms_uri: smsUri,
           tel_uri: telUri,

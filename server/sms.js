@@ -3,7 +3,17 @@
  * Supports Twilio (SMS + Voice Call TwiML), Fast2SMS, MSG91, generic webhook, and built-in local gateway.
  */
 
-export function buildSosMessage({ profile, latitude, longitude, accuracy, mode, scannerRole, timestamp }) {
+export function normalizePhoneForTwilio(rawPhone) {
+  const cleaned = String(rawPhone || '').replace(/[\s()-]/g, '');
+  if (!cleaned) return '';
+  if (cleaned.startsWith('+')) return cleaned;
+  // Auto-add India +91 country code for 10-digit Indian mobile numbers
+  if (/^[6-9]\d{9}$/.test(cleaned)) return `+91${cleaned}`;
+  if (/^91[6-9]\d{9}$/.test(cleaned)) return `+${cleaned}`;
+  return cleaned;
+}
+
+export function buildSosMessage({ profile, latitude, longitude, accuracy, mode, scannerRole, triggeredBy, timestamp }) {
   const timeStr = new Date(timestamp || Date.now()).toLocaleString('en-IN', {
     dateStyle: 'short',
     timeStyle: 'short'
@@ -17,13 +27,21 @@ export function buildSosMessage({ profile, latitude, longitude, accuracy, mode, 
 
   const blood = profile.blood_group ? `Blood: ${profile.blood_group}` : 'Blood: Unknown';
   const agePart = profile.age ? ` | Age: ${profile.age}` : '';
-  const roleLabel = scannerRole === 'hospital' ? 'Hospital Scan' : 'Bystander Scan';
+  const roleLabel = scannerRole === 'hospital' ? 'Hospital Scan' : 'Bystander';
+  const triggerLabel =
+    mode === 'offline_sms_fallback'
+      ? 'Offline SMS Fallback'
+      : triggeredBy === 'manual_button'
+        ? 'Manual SOS Alert'
+        : triggeredBy === 'voice_command'
+          ? 'Voice Command SOS'
+          : 'QR Scan SOS';
 
   return [
     `[SEMS EMERGENCY SOS] ${profile.full_name} needs urgent help!`,
     `${blood}${agePart}`,
     coordsLine,
-    `Trigger: ${mode === 'offline_sms_fallback' ? 'Offline SMS Fallback' : 'QR Scan Auto-SOS'} (${roleLabel}) @ ${timeStr}`
+    `Trigger: ${triggerLabel} (${roleLabel}) @ ${timeStr}`
   ].join('\n');
 }
 
@@ -56,7 +74,7 @@ export async function dispatchSmsToContacts({ contacts, messageBody }) {
         const sid = process.env.TWILIO_ACCOUNT_SID;
         const token = process.env.TWILIO_AUTH_TOKEN;
         const params = new URLSearchParams({
-          To: recipient.phone_number,
+          To: normalizePhoneForTwilio(recipient.phone_number),
           From: process.env.TWILIO_FROM_NUMBER,
           Body: messageBody
         });
@@ -202,7 +220,7 @@ export async function dispatchAutomatedEmergencyCall({ profile, contacts, latitu
       const token = process.env.TWILIO_AUTH_TOKEN;
       const twiml = `<Response><Say voice="alice">${spokenSummary.replace(/[<>&]/g, '')}</Say></Response>`;
       const params = new URLSearchParams({
-        To: primary.phone_number,
+        To: normalizePhoneForTwilio(primary.phone_number),
         From: process.env.TWILIO_FROM_NUMBER,
         Twiml: twiml
       });

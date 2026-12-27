@@ -10,6 +10,7 @@ process.env.EMRS_DB_PATH = tempDbPath;
 process.env.SMS_PROVIDER = 'mock';
 
 const { createApp } = await import('../index.js');
+const { normalizePhoneForTwilio } = await import('../sms.js');
 const {
   initDb,
   closeDb,
@@ -488,4 +489,64 @@ test('Mobile OTP hashes codes at rest & brute-force login lockout protects accou
   assert.equal(lockedResp.status, 429);
   const lockedData = await lockedResp.json();
   assert.ok(lockedData.retry_after_seconds > 0);
+});
+
+test('Indian phone normalization and device SMS + call permission fallback update SOS log status', async () => {
+  assert.equal(normalizePhoneForTwilio('6363594071'), '+916363594071');
+  assert.equal(normalizePhoneForTwilio('+918073534205'), '+918073534205');
+
+  const devTrigger = await fetch(`${baseUrl}/api/sos/${DEMO_PROFILE_ID}/trigger`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      latitude: 12.82727,
+      longitude: 77.5899,
+      accuracy: 19,
+      mode: 'online_api',
+      triggered_by: 'manual_button',
+      delivery_channel: 'device_sms'
+    })
+  });
+  assert.equal(devTrigger.status, 201);
+  const devData = await devTrigger.json();
+  assert.equal(devData.alert.sms_status, 'sent_via_device');
+  assert.equal(devData.alert.call_status, 'awaiting_permission');
+
+  // Verify confirming device SMS handoff and call permission on an existing alert
+  const stdTrigger = await fetch(`${baseUrl}/api/sos/${DEMO_PROFILE_ID}/trigger`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      latitude: 12.82727,
+      longitude: 77.5899,
+      mode: 'online_api',
+      triggered_by: 'manual_button'
+    })
+  });
+  assert.equal(stdTrigger.status, 201);
+  const stdData = await stdTrigger.json();
+
+  const smsFallbackResp = await fetch(
+    `${baseUrl}/api/sos/${DEMO_PROFILE_ID}/alert/${stdData.alert.alert_id}/device-fallback`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'device_sms_launched' })
+    }
+  );
+  assert.equal(smsFallbackResp.status, 200);
+  const smsFallbackData = await smsFallbackResp.json();
+  assert.equal(smsFallbackData.sms_status, 'sent_via_device');
+
+  const callPermResp = await fetch(
+    `${baseUrl}/api/sos/${DEMO_PROFILE_ID}/alert/${stdData.alert.alert_id}/device-fallback`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'call_permission_granted' })
+    }
+  );
+  assert.equal(callPermResp.status, 200);
+  const callPermData = await callPermResp.json();
+  assert.equal(callPermData.call_status, 'initiated_via_device');
 });

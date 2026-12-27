@@ -1093,7 +1093,17 @@ export default function DashboardPage({ token, profile, setProfile, onLogout, na
                     <div style={{ display: 'flex', gap: '0.4rem' }}>
                       <span className="chip chip-neutral">{a.scanner_role || 'bystander'}</span>
                       <span className="chip chip-danger">{a.mode}</span>
-                      <span className="chip chip-info">SMS: {a.sms_status}</span>
+                      <span
+                        className={`chip ${
+                          a.sms_status === 'sent' || a.sms_status === 'sent_via_device'
+                            ? 'chip-success'
+                            : a.sms_status === 'failed'
+                              ? 'chip-danger'
+                              : 'chip-info'
+                        }`}
+                      >
+                        SMS: {a.sms_status === 'sent_via_device' ? 'sent (Phone SMS)' : a.sms_status}
+                      </span>
                     </div>
                   </div>
                   <div style={{ fontSize: '0.88rem', color: 'var(--text-muted)', marginTop: '0.35rem' }}>
